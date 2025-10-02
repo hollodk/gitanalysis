@@ -7,7 +7,9 @@
   "private": true,
   "description": "CLI to generate a static HTML report with charts and tables for a local git repository",
   "scripts": {
-    "report": "node src/index.js"
+    "beastscan": "node src/index.js --repo ../beastscan-v2",
+    "visionapp": "node src/index.js --repo ../visionapp",
+    "visionappserver": "node src/index.js --repo ../../visionapp-server"
   },
   "engines": {
     "node": ">=16"

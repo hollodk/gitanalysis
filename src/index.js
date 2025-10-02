@@ -149,12 +149,17 @@ function computeAggregates(commits) {
     return /(^|\/)(test|tests|__tests__|spec|integration)\b/.test(lower) || /\.(test|spec)\./.test(lower);
   };
 
+  const INCLUDED_CATS = new Set(['Code','Tests','Docs']);
+  const includedTotals = new Map(); // email(lower) -> { adds, dels }
+  const includedActiveDaysMap = new Map(); // email(lower) -> Set(dayKey)
+
   // Language & category classification accumulators and helpers
   const langAdds = new Map(); // lang -> additions
   const langDels = new Map(); // lang -> deletions
   const catAdds = new Map();  // category -> additions
   const catDels = new Map();  // category -> deletions
   const categoryByWeek = new Map(); // week -> Map(category -> churn)
+  const categoriesSet = new Set();
 
   const getExt = (p) => {
     if (!p) return '';
@@ -270,6 +275,22 @@ function computeAggregates(commits) {
       // Language/category accumulation
       const cls = classifyFile(f.path);
       const category = isTest ? 'Tests' : cls.category;
+      categoriesSet.add(category);
+
+      // Included categories (Code/Tests/Docs) per-author totals and active days
+      if (INCLUDED_CATS.has(category)) {
+        const inc = includedTotals.get(key) || { adds: 0, dels: 0 };
+        inc.adds += f.additions;
+        inc.dels += f.deletions;
+        includedTotals.set(key, inc);
+
+        if ((f.additions + f.deletions) > 0) {
+          const s = includedActiveDaysMap.get(key) || new Set();
+          s.add(dayKey);
+          includedActiveDaysMap.set(key, s);
+        }
+      }
+
       const langKey = cls.lang;
 
       // Language totals
@@ -320,12 +341,30 @@ function computeAggregates(commits) {
     deletions: delsByWeek.get(week) || 0
   }));
 
-  const authorStats = Array.from(authors.values())
-    .map(a => {
+  const authorStats = Array.from(authors.entries())
+    .map(([emailKey, a]) => {
       const net = (a.additions || 0) - (a.deletions || 0);
       const activeDays = a.activeDays ? a.activeDays.size : 0;
-      const avgNetPerDay = net / Math.max(1, activeDays);
-      return { ...a, net, avgNetPerDay, activeDays };
+
+      const inc = includedTotals.get(emailKey) || { adds: 0, dels: 0 };
+      const addIncluded = inc.adds || 0;
+      const delIncluded = inc.dels || 0;
+      const netIncluded = addIncluded - delIncluded;
+
+      const incDaysSet = includedActiveDaysMap.get(emailKey);
+      const includedActiveDays = incDaysSet ? incDaysSet.size : 0;
+      const avgNetPerDayIncl = netIncluded / Math.max(1, includedActiveDays);
+
+      return {
+        ...a,
+        net,
+        activeDays,
+        addIncluded,
+        delIncluded,
+        netIncluded,
+        includedActiveDays,
+        avgNetPerDayIncl
+      };
     })
     .sort((x, y) => y.commits - x.commits);
 
@@ -353,7 +392,6 @@ function computeAggregates(commits) {
   }
 
   // Per-author per-day arrays for included categories only (Code, Tests, Docs)
-  const INCLUDED_CATS = new Set(['Code','Tests','Docs']);
   const perAuthorDailyIncl = {};
   for (const [key, a] of authors.entries()) {
     perAuthorDailyIncl[key] = {
@@ -375,6 +413,37 @@ function computeAggregates(commits) {
       const isT = isTestFile(f.path);
       const category = isT ? 'Tests' : cls.category;
       if (!INCLUDED_CATS.has(category)) continue;
+      pad.adds[idx] += f.additions;
+      pad.dels[idx] += f.deletions;
+      pad.net[idx]  += (f.additions - f.deletions);
+    }
+  }
+
+  // Per-author per-day arrays by category (all categories)
+  const perAuthorDailyByCategory = {};
+  const categoriesList = Array.from(categoriesSet).sort();
+
+  for (const c of commits) {
+    const idx = dateIndex.get(toISODate(new Date(c.authorDate)));
+    if (idx == null) continue;
+    const emailKey = (c.authorEmail || '').toLowerCase();
+
+    for (const f of c.files) {
+      const cls = classifyFile(f.path);
+      const isT = isTestFile(f.path);
+      const category = isT ? 'Tests' : cls.category;
+
+      if (!perAuthorDailyByCategory[category]) perAuthorDailyByCategory[category] = {};
+      let pad = perAuthorDailyByCategory[category][emailKey];
+      if (!pad) {
+        pad = perAuthorDailyByCategory[category][emailKey] = {
+          name: (authors.get(emailKey) || {}).name,
+          email: (authors.get(emailKey) || {}).email,
+          adds: Array(dailyDates.length).fill(0),
+          dels: Array(dailyDates.length).fill(0),
+          net: Array(dailyDates.length).fill(0)
+        };
+      }
       pad.adds[idx] += f.additions;
       pad.dels[idx] += f.deletions;
       pad.net[idx]  += (f.additions - f.deletions);
@@ -462,6 +531,8 @@ function computeAggregates(commits) {
     dailyDates,
     perAuthorDaily,
     perAuthorDailyIncl,
+    categoriesList,
+    perAuthorDailyByCategory,
     categoryChurn,
     languageChurn,
     weeklyCategory,
@@ -526,6 +597,13 @@ function buildHtmlReport(data) {
     '  <h2 class="text-xl font-semibold mt-8 mb-2">Top Authors</h2>',
     '  <table id="authors-table" class="table-auto w-full bg-white border border-gray-200 rounded-lg overflow-hidden text-sm"><thead class="bg-gray-50"><tr>',
     '    <th class="px-3 py-2 text-left">Author</th><th class="px-3 py-2 text-left">Commits</th><th class="px-3 py-2 text-left">Additions</th><th class="px-3 py-2 text-left">Deletions</th><th class="px-3 py-2 text-left">Net</th><th class="px-3 py-2 text-left">Avg net/day</th><th class="px-3 py-2 text-left">Days active</th><th class="px-3 py-2 text-left">First</th><th class="px-3 py-2 text-left">Last</th>',
+    '  </tr></thead><tbody></tbody></table>',
+    '  <h2 class="text-xl font-semibold mt-8 mb-2">Filtered by categories</h2>',
+    '  <div id="cat-filter" class="flex flex-wrap gap-3 mb-3"></div>',
+    '  <div class="w-full h-[500px] bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-timeline-filtered" class="w-full h-full"></canvas></div>',
+    '  <h3 class="text-lg font-semibold mt-6 mb-2">Top Authors (filtered)</h3>',
+    '  <table id="authors-table-filtered" class="table-auto w-full bg-white border border-gray-200 rounded-lg overflow-hidden text-sm"><thead class="bg-gray-50"><tr>',
+    '    <th class="px-3 py-2 text-left">Author</th><th class="px-3 py-2 text-left">Additions</th><th class="px-3 py-2 text-left">Deletions</th><th class="px-3 py-2 text-left">Net</th><th class="px-3 py-2 text-left">Avg net/day</th><th class="px-3 py-2 text-left">Active days</th>',
     '  </tr></thead><tbody></tbody></table>',
     `  <script>window.__DATA__ = ${payload};</script>`,
     '  <script>',
@@ -685,7 +763,7 @@ function buildHtmlReport(data) {
     '      const datasets = [];',
     '      chosen.forEach((a, i) => {',
     '        const key = (a.email || "").toLowerCase();',
-    '        const pad = (D.perAuthorDaily && D.perAuthorDaily[key]) ? D.perAuthorDaily[key] : null;',
+    '        const pad = (D.perAuthorDailyIncl && D.perAuthorDailyIncl[key]) ? D.perAuthorDailyIncl[key] : null;',
     '        const base = colorFor(a);',
     '        const name = a.name || a.email || `Author ${i+1}`;',
     '        if (pad) {',
@@ -740,8 +818,138 @@ function buildHtmlReport(data) {
     '      const tbody = document.querySelector("#authors-table tbody");',
     '      (D.authorStats).forEach(a => {',
     '        const tr = document.createElement("tr");',
-    '        tr.innerHTML = `<td class="px-3 py-2">${(a.name||a.email)||""}</td><td class="px-3 py-2">${fmt(a.commits)}</td><td class="px-3 py-2">${fmt(a.additions)}</td><td class="px-3 py-2">${fmt(a.deletions)}</td><td class="px-3 py-2">${fmt(a.net)}</td><td class="px-3 py-2">${(a.avgNetPerDay||0).toFixed(1)}</td><td class="px-3 py-2">${fmt(a.activeDays||0)}</td><td class="px-3 py-2">${a.firstCommit?new Date(a.firstCommit).toISOString().slice(0,10):""}</td><td class="px-3 py-2">${a.lastCommit?new Date(a.lastCommit).toISOString().slice(0,10):""}</td>`;',
+    '        tr.innerHTML = `<td class="px-3 py-2">${(a.name||a.email)||""}</td><td class="px-3 py-2">${fmt(a.commits)}</td><td class="px-3 py-2">${fmt(a.addIncluded||0)}</td><td class="px-3 py-2">${fmt(a.delIncluded||0)}</td><td class="px-3 py-2">${fmt(a.netIncluded||0)}</td><td class="px-3 py-2">${(a.avgNetPerDayIncl||0).toFixed(1)}</td><td class="px-3 py-2">${fmt(a.includedActiveDays||0)}</td><td class="px-3 py-2">${a.firstCommit?new Date(a.firstCommit).toISOString().slice(0,10):""}</td><td class="px-3 py-2">${a.lastCommit?new Date(a.lastCommit).toISOString().slice(0,10):""}</td>`;',
     '        tbody.appendChild(tr);',
+    '      });',
+    '',
+    '      // Filtered-by-categories UI + chart + table',
+    '      const CATS_ALL = D.categoriesList || [];',
+    '      const perCat = D.perAuthorDailyByCategory || {};',
+    '      const filterEl = document.getElementById("cat-filter");',
+    '      const defaultSelected = new Set(["Code","Tests","Docs"]);',
+    '      // Build checkboxes',
+    '      CATS_ALL.forEach(cat => {',
+    '        const id = `cat-${cat.replace(/[^a-z0-9]+/gi,"-")}`;',
+    '        const wrap = document.createElement("label");',
+    '        wrap.className = "inline-flex items-center gap-2 text-sm bg-white border border-gray-200 rounded px-2 py-1";',
+    '        const cb = document.createElement("input");',
+    '        cb.type = "checkbox";',
+    '        cb.value = cat;',
+    '        cb.id = id;',
+    '        cb.checked = defaultSelected.has(cat);',
+    '        wrap.appendChild(cb);',
+    '        const span = document.createElement("span");',
+    '        span.textContent = cat;',
+    '        wrap.appendChild(span);',
+    '        filterEl.appendChild(wrap);',
+    '      });',
+    '      const getSelectedCats = () =>',
+    '        Array.from(filterEl.querySelectorAll("input[type=checkbox]:checked")).map(i => i.value);',
+    '',
+    '      // Weekend shading plugin reused',
+    '      const weekendShading2 = {',
+    '        id: "weekendShading2",',
+    '        beforeDatasetsDraw(chart, args, pluginOptions) {',
+    '          const {ctx, chartArea, scales} = chart;',
+    '          if (!chartArea || !scales || !scales.x) return;',
+    '          const x = scales.x;',
+    '          const labels = chart.data.labels || [];',
+    '          if (!labels.length) return;',
+    '          const px = labels.map((_, i) => x.getPixelForValue(i));',
+    '          ctx.save();',
+    '          ctx.fillStyle = (pluginOptions && pluginOptions.color) || "rgba(107,114,128,0.08)";',
+    '          for (let i = 0; i < labels.length; i++) {',
+    '            const d = new Date(labels[i] + "T00:00:00Z");',
+    '            const dow = d.getUTCDay();',
+    '            if (dow === 0 || dow === 6) {',
+    '              const left = i === 0 ? chartArea.left : (px[i-1] + px[i]) / 2;',
+    '              const right = i === labels.length - 1 ? chartArea.right : (px[i] + px[i+1]) / 2;',
+    '              ctx.fillRect(left, chartArea.top, right - left, chartArea.bottom - chartArea.top);',
+    '            }',
+    '          }',
+    '          ctx.restore();',
+    '        }',
+    '      };',
+    '',
+    '      // Compute combined series per author for selected categories',
+    '      const dateLabelsF = D.dailyDates || [];',
+    '      const tlfCtx = document.getElementById("chart-timeline-filtered").getContext("2d");',
+    '',
+    '      function combineSeriesForAuthor(emailKey, cats) {',
+    '        const adds = Array(dateLabelsF.length).fill(0);',
+    '        const dels = Array(dateLabelsF.length).fill(0);',
+    '        const net  = Array(dateLabelsF.length).fill(0);',
+    '        cats.forEach(cat => {',
+    '          const bucket = perCat[cat] && perCat[cat][emailKey];',
+    '          if (!bucket) return;',
+    '          for (let i = 0; i < dateLabelsF.length; i++) {',
+    '            adds[i] += bucket.adds[i] || 0;',
+    '            dels[i] += bucket.dels[i] || 0;',
+    '            net[i]  += bucket.net[i]  || 0;',
+    '          }',
+    '        });',
+    '        return { adds, dels, net };',
+    '      }',
+    '',
+    '      function buildFiltered(selectedCats) {',
+    '        // Rank authors by total churn within selected cats',
+    '        const authors = (D.authorStats || []);',
+    '        const ranked = authors.map(a => {',
+    '          const key = (a.email || "").toLowerCase();',
+    '          const combined = combineSeriesForAuthor(key, selectedCats);',
+    '          const sumAdds = combined.adds.reduce((s,v)=>s+v,0);',
+    '          const sumDels = combined.dels.reduce((s,v)=>s+v,0);',
+    '          const sumNet  = combined.net.reduce((s,v)=>s+v,0);',
+    '          const activeDays = combined.adds.map((v,i)=> (v||combined.dels[i]||combined.net[i]) ? 1 : 0)',
+    '            .reduce((s,v)=>s+v,0);',
+    '          return { a, key, combined, sumAdds, sumDels, sumNet, activeDays };',
+    '        }).filter(x => (x.sumAdds + x.sumDels + Math.abs(x.sumNet)) > 0)',
+    '          .sort((x,y) => (y.sumAdds + y.sumDels) - (x.sumAdds + x.sumDels)); // by churn',
+    '',
+    '        // Datasets for top 5 authors',
+    '        const top = ranked.slice(0, 5);',
+    '        const datasets = [];',
+    '        top.forEach(({ a, combined }) => {',
+    '          const base = colorFor(a);',
+    '          const name = a.name || a.email || "Author";',
+    '          datasets.push(',
+    '            { label: `${name} (adds)`, data: combined.adds, borderColor: base, backgroundColor: base + "33", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 1 },',
+    '            { label: `${name} (dels)`, data: combined.dels, borderColor: base, backgroundColor: base + "22", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 1, borderDash: [6,4] },',
+    '            { label: `${name} (net)`,  data: combined.net,  borderColor: base, backgroundColor: base + "55", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 2 }',
+    '          );',
+    '        });',
+    '',
+    '        // Table rows for all active authors in selection, sorted by net desc',
+    '        const tbodyF = document.querySelector("#authors-table-filtered tbody");',
+    '        tbodyF.innerHTML = "";',
+    '        ranked.sort((x,y) => y.sumNet - x.sumNet).forEach(({ a, sumAdds, sumDels, sumNet, activeDays }) => {',
+    '          const avg = sumNet / Math.max(1, activeDays);',
+    '          const base = colorFor(a);',
+    '          const dot = `<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${base};margin-right:8px;"></span>`;',
+    '          const tr = document.createElement("tr");',
+    '          tr.innerHTML = `<td class="px-3 py-2">${dot}${a.name || a.email || ""}</td><td class="px-3 py-2">${sumAdds.toLocaleString()}</td><td class="px-3 py-2">${sumDels.toLocaleString()}</td><td class="px-3 py-2">${sumNet.toLocaleString()}</td><td class="px-3 py-2">${avg.toFixed(1)}</td><td class="px-3 py-2">${activeDays}</td>`;',
+    '          tbodyF.appendChild(tr);',
+    '        });',
+    '',
+    '        return datasets;',
+    '      }',
+    '',
+    '      let selected = getSelectedCats();',
+    '      let filteredChart = new Chart(tlfCtx, {',
+    '        type: "line",',
+    '        data: { labels: dateLabelsF, datasets: buildFiltered(selected) },',
+    '        plugins: [weekendShading2],',
+    '        options: {',
+    '          responsive: true, maintainAspectRatio: false,',
+    '          scales: { x: { ticks: { maxRotation: 0, autoSkip: true } }, y: { beginAtZero: true } },',
+    '          plugins: { legend: { position: "bottom" }, weekendShading2: { color: "rgba(107,114,128,0.08)" } }',
+    '        }',
+    '      });',
+    '',
+    '      filterEl.addEventListener("change", () => {',
+    '        selected = getSelectedCats();',
+    '        filteredChart.data.datasets = buildFiltered(selected);',
+    '        filteredChart.update();',
     '      });',
     '    })();',
     '  </script>',
