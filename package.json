@@ -1,0 +1,16 @@
+{
+  "name": "git-insights",
+  "version": "1.0.0",
+  "bin": {
+    "git-insights": "src/index.js"
+  },
+  "private": true,
+  "description": "CLI to generate a static HTML report with charts and tables for a local git repository",
+  "scripts": {
+    "report": "node src/index.js"
+  },
+  "engines": {
+    "node": ">=16"
+  },
+  "license": "MIT"
+}

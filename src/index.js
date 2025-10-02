@@ -1,0 +1,861 @@
+#!/usr/bin/env node
+const fs = require('fs');
+const path = require('path');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
+const execFileAsync = promisify(execFile);
+
+function parseArgs(argv) {
+  const args = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const key = a.slice(2);
+      const next = argv[i + 1];
+      if (next && !next.startsWith('--')) {
+        args[key] = next;
+        i++;
+      } else {
+        args[key] = true;
+      }
+    }
+  }
+  return args;
+}
+
+const args = parseArgs(process.argv.slice(2));
+if (!args.repo) {
+  console.error('Error: --repo <path> is required');
+  process.exit(1);
+}
+const repo = path.resolve(args.repo);
+if (!fs.existsSync(repo) || !fs.existsSync(path.join(repo, '.git'))) {
+  console.error('Error: --repo must point to a local git working tree with a .git directory');
+  process.exit(1);
+}
+const outDir = path.resolve(args.out || 'report');
+fs.mkdirSync(outDir, { recursive: true });
+
+async function getGitLog(repo, { since, until, includeMerges }) {
+  const gitArgs = [
+    '-C', repo,
+    'log',
+    '--all',
+    '--no-color',
+    '--date=iso-strict',
+    '--pretty=format:%H%x09%an%x09%ae%x09%ad%x09%s',
+    '--numstat'
+  ];
+  if (!includeMerges) gitArgs.push('--no-merges');
+  if (since) gitArgs.push(`--since=${since}`);
+  if (until) gitArgs.push(`--until=${until}`);
+
+  const { stdout } = await execFileAsync('git', gitArgs, {
+    maxBuffer: 1024 * 1024 * 1024,
+    windowsHide: true
+  });
+  return stdout;
+}
+
+function parseGitLog(logText) {
+  const lines = logText.split('\n');
+  const commits = [];
+  let current = null;
+
+  const isHeader = (line) => {
+    if (!line) return false;
+    return /^[0-9a-f]{40}\t/.test(line);
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+
+    if (isHeader(line)) {
+      if (current) commits.push(current);
+      const parts = line.split('\t');
+      const [sha, authorName, authorEmail, authorDate] = parts;
+      const subject = parts.slice(4).join('\t') || '';
+      current = {
+        sha,
+        authorName,
+        authorEmail,
+        authorDate,
+        subject,
+        files: [],
+        additions: 0,
+        deletions: 0
+      };
+      continue;
+    }
+
+    if (!current) continue;
+    if (!line) continue;
+
+    const parts = line.split('\t');
+    if (parts.length >= 3) {
+      let add = parts[0];
+      let del = parts[1];
+      const filePath = parts.slice(2).join('\t');
+      const a = add === '-' ? 0 : parseInt(add, 10) || 0;
+      const d = del === '-' ? 0 : parseInt(del, 10) || 0;
+
+      current.files.push({ path: filePath, additions: a, deletions: d });
+      current.additions += a;
+      current.deletions += d;
+    }
+  }
+  if (current) commits.push(current);
+  return commits;
+}
+
+function toISODate(d) {
+  return new Date(d).toISOString().slice(0, 10);
+}
+
+function isoWeekKey(date) {
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+  const ww = String(weekNo).padStart(2, '0');
+  return `${d.getUTCFullYear()}-W${ww}`;
+}
+
+function computeAggregates(commits) {
+  const byDay = new Map();
+  const addsByWeek = new Map();
+  const delsByWeek = new Map();
+  const authors = new Map();
+  const heatmap = Array.from({ length: 7 }, () => Array(24).fill(0));
+  let firstDate = null;
+  let lastDate = null;
+  let totalAdd = 0, totalDel = 0;
+
+  const commitSizes = [];
+  let largeCommitCount = 0;
+  let bugfixCount = 0;
+  let revertCount = 0;
+  const LARGE_THRESHOLD = 500;
+
+  const filesMap = new Map(); // path -> {adds,dels,touches,authors:Set,byAuthor:Map}
+  const fileTouchCount = new Map(); // path -> touches
+  const pairCounts = new Map(); // "a||b" -> pair changes count
+  const testByWeek = new Map(); // week -> changed lines in tests
+  const codeByWeek = new Map(); // week -> changed lines in non-tests
+  const emailToName = new Map();
+
+  const isTestFile = (p) => {
+    const lower = (p || '').toLowerCase();
+    return /(^|\/)(test|tests|__tests__|spec|integration)\b/.test(lower) || /\.(test|spec)\./.test(lower);
+  };
+
+  for (const c of commits) {
+    const d = new Date(c.authorDate);
+    const dayKey = toISODate(d);
+    const weekKey = isoWeekKey(d);
+    const dow = (d.getUTCDay() + 6) % 7; // Monday=0
+    const hour = d.getUTCHours();
+
+    byDay.set(dayKey, (byDay.get(dayKey) || 0) + 1);
+    addsByWeek.set(weekKey, (addsByWeek.get(weekKey) || 0) + c.additions);
+    delsByWeek.set(weekKey, (delsByWeek.get(weekKey) || 0) + c.deletions);
+    heatmap[dow][hour] += 1;
+
+    const key = (c.authorEmail || '').toLowerCase();
+    const a = authors.get(key) || {
+      name: c.authorName,
+      email: c.authorEmail,
+      commits: 0,
+      additions: 0,
+      deletions: 0,
+      firstCommit: c.authorDate,
+      lastCommit: c.authorDate,
+      activeDays: new Set()
+    };
+    a.commits += 1;
+    a.additions += c.additions;
+    a.deletions += c.deletions;
+    a.activeDays.add(dayKey);
+    if (!a.firstCommit || new Date(c.authorDate) < new Date(a.firstCommit)) a.firstCommit = c.authorDate;
+    if (!a.lastCommit || new Date(c.authorDate) > new Date(a.lastCommit)) a.lastCommit = c.authorDate;
+    authors.set(key, a);
+
+    // Per-commit quality metrics
+    const commitSize = c.additions + c.deletions;
+    commitSizes.push(commitSize);
+    if (commitSize > LARGE_THRESHOLD) largeCommitCount++;
+    if (c.subject) {
+      const subj = c.subject.toLowerCase();
+      if (/^revert\b/.test(subj)) revertCount++;
+      if (/\b(fix|bug|hotfix|revert|patch)\b/.test(subj)) bugfixCount++;
+    }
+
+    // Per-file churn, ownership, test vs code churn, and coupling
+    const changedSet = new Set();
+    for (const f of c.files) {
+      changedSet.add(f.path);
+      let fe = filesMap.get(f.path);
+      if (!fe) {
+        fe = { path: f.path, adds: 0, dels: 0, touches: 0, authors: new Set(), byAuthor: new Map() };
+        filesMap.set(f.path, fe);
+      }
+      fe.adds += f.additions;
+      fe.dels += f.deletions;
+      fe.touches += 1;
+      fe.authors.add(key);
+      fe.byAuthor.set(key, (fe.byAuthor.get(key) || 0) + 1);
+      emailToName.set(key, c.authorName);
+
+      const changed = f.additions + f.deletions;
+      const isTest = isTestFile(f.path);
+      const dest = isTest ? testByWeek : codeByWeek;
+      dest.set(weekKey, (dest.get(weekKey) || 0) + changed);
+    }
+
+    // Touch counts and temporal coupling
+    const filesArr = Array.from(changedSet);
+    filesArr.forEach(p => fileTouchCount.set(p, (fileTouchCount.get(p) || 0) + 1));
+    const MAX_FILES_FOR_COUPLING = 25;
+    if (filesArr.length <= MAX_FILES_FOR_COUPLING) {
+      for (let i = 0; i < filesArr.length; i++) {
+        for (let j = i + 1; j < filesArr.length; j++) {
+          const aPath = filesArr[i];
+          const bPath = filesArr[j];
+          const a = aPath < bPath ? aPath : bPath;
+          const b = aPath < bPath ? bPath : aPath;
+          const k = a + '||' + b;
+          pairCounts.set(k, (pairCounts.get(k) || 0) + 1);
+        }
+      }
+    }
+
+    if (!firstDate || d < firstDate) firstDate = d;
+    if (!lastDate || d > lastDate) lastDate = d;
+    totalAdd += c.additions;
+    totalDel += c.deletions;
+  }
+
+  const commitsByDay = Array.from(byDay.entries())
+    .map(([date, count]) => ({ date, count }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+
+  const weeks = Array.from(new Set([...addsByWeek.keys(), ...delsByWeek.keys()])).sort();
+  const weekly = weeks.map(week => ({
+    week,
+    additions: addsByWeek.get(week) || 0,
+    deletions: delsByWeek.get(week) || 0
+  }));
+
+  const authorStats = Array.from(authors.values())
+    .map(a => {
+      const net = (a.additions || 0) - (a.deletions || 0);
+      const activeDays = a.activeDays ? a.activeDays.size : 0;
+      const avgNetPerDay = net / Math.max(1, activeDays);
+      return { ...a, net, avgNetPerDay, activeDays };
+    })
+    .sort((x, y) => y.commits - x.commits);
+
+  // Build per-author per-day arrays for timeline
+  const dailyDates = commitsByDay.map(x => x.date);
+  const dateIndex = new Map(dailyDates.map((d, i) => [d, i]));
+  const perAuthorDaily = {};
+  for (const [key, a] of authors.entries()) {
+    perAuthorDaily[key] = {
+      name: a.name,
+      email: a.email,
+      adds: Array(dailyDates.length).fill(0),
+      dels: Array(dailyDates.length).fill(0),
+      net: Array(dailyDates.length).fill(0)
+    };
+  }
+  for (const c of commits) {
+    const idx = dateIndex.get(toISODate(new Date(c.authorDate)));
+    if (idx == null) continue;
+    const k = (c.authorEmail || '').toLowerCase();
+    if (!perAuthorDaily[k]) continue;
+    perAuthorDaily[k].adds[idx] += c.additions;
+    perAuthorDaily[k].dels[idx] += c.deletions;
+    perAuthorDaily[k].net[idx] += (c.additions - c.deletions);
+  }
+
+  const hotspots = Array.from(filesMap.values())
+    .map(e => ({ path: e.path, churn: e.adds + e.dels, touches: e.touches, authorsCount: e.authors.size }))
+    .sort((a, b) => b.churn - a.churn)
+    .slice(0, 20);
+
+  const ownership = Array.from(filesMap.values()).map(e => {
+    let primaryEmail = null, primaryTouches = 0;
+    for (const [em, cnt] of e.byAuthor.entries()) {
+      if (cnt > primaryTouches) { primaryTouches = cnt; primaryEmail = em; }
+    }
+    const share = e.touches ? primaryTouches / e.touches : 0;
+    const name = primaryEmail ? (emailToName.get(primaryEmail) || primaryEmail) : '';
+    return {
+      path: e.path,
+      primaryEmail,
+      primaryName: name,
+      primaryShare: share,
+      touches: e.touches,
+      authorsCount: e.authors.size,
+      churn: e.adds + e.dels
+    };
+  }).sort((a, b) => (a.primaryShare - b.primaryShare) || (b.touches - a.touches))
+    .slice(0, 50);
+
+  const coupling = Array.from(pairCounts.entries()).map(([k, cnt]) => {
+    const [a, b] = k.split('||');
+    const ta = fileTouchCount.get(a) || 1;
+    const tb = fileTouchCount.get(b) || 1;
+    const strength = cnt / Math.min(ta, tb);
+    return { a, b, pairChanges: cnt, strength };
+  }).sort((x, y) => y.pairChanges - x.pairChanges)
+    .slice(0, 30);
+
+  const weekKeysQC = Array.from(new Set([...testByWeek.keys(), ...codeByWeek.keys()])).sort();
+  const testChurnWeekly = weekKeysQC.map(week => ({
+    week,
+    test: testByWeek.get(week) || 0,
+    code: codeByWeek.get(week) || 0
+  }));
+  const totalTest = testChurnWeekly.reduce((s, x) => s + x.test, 0);
+  const totalCode = testChurnWeekly.reduce((s, x) => s + x.code, 0);
+
+  return {
+    summary: {
+      totalCommits: commits.length,
+      totalAdditions: totalAdd,
+      totalDeletions: totalDel,
+      periodStart: firstDate ? firstDate.toISOString() : null,
+      periodEnd: lastDate ? lastDate.toISOString() : null,
+      authorsCount: authorStats.length
+    },
+    commitsByDay,
+    weekly,
+    authorStats,
+    heatmap,
+    dailyDates,
+    perAuthorDaily,
+    quality: {
+      commitSizes,
+      largeThreshold: LARGE_THRESHOLD,
+      largeCommitCount,
+      bugfixCount,
+      revertCount,
+      hotspots,
+      ownership,
+      coupling,
+      testChurnWeekly,
+      totalTest,
+      totalCode
+    }
+  };
+}
+
+function buildHtmlReport(data) {
+  const payload = JSON.stringify(data);
+  return [
+    '<!doctype html>',
+    '<html>',
+    '<head>',
+    '  <meta charset="utf-8" />',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
+    '  <title>Git Insights Report</title>',
+    '  <link rel="preconnect" href="https://cdn.jsdelivr.net" />',
+    '  <script src="https://cdn.tailwindcss.com"></script>',
+    '  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>',
+    '  <style>',
+    '    /* Minimal custom styles; most styling via Tailwind */',
+    '    canvas { background: #fff; }',
+    '  </style>',
+    '</head>',
+    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50">',
+    '  <nav class="mb-6">',
+    '    <ul class="flex items-center gap-4 text-sm">',
+    '      <li><a href="index.html" class="text-blue-600 font-semibold">Dashboard</a></li>',
+    '      <li><a href="weekly.html" class="text-gray-600 hover:text-gray-800">Weekly</a></li>',
+    '      <li><a href="quality.html" class="text-gray-600 hover:text-gray-800">Quality</a></li>',
+    '    </ul>',
+    '  </nav>',
+    '  <h1 class="text-2xl font-semibold mb-1">Git Insights <span class="text-gray-500 text-base align-middle">(static report)</span></h1>',
+    '  <div id="summary"></div>',
+    '  <div class="grid grid-cols-1 sm:grid-cols-2 gap-6">',
+    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-commits" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-weekly" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-authors" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-heatmap" class="w-full h-full"></canvas></div>',
+    '  </div>',
+    '  <h2 class="text-xl font-semibold mt-8 mb-2">Per-author timeline</h2>',
+    '  <div class="w-full h-[500px] bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-timeline" class="w-full h-full"></canvas></div>',
+    '  <h2 class="text-xl font-semibold mt-8 mb-2">Top Authors</h2>',
+    '  <table id="authors-table" class="table-auto w-full bg-white border border-gray-200 rounded-lg overflow-hidden text-sm"><thead class="bg-gray-50"><tr>',
+    '    <th class="px-3 py-2 text-left">Author</th><th class="px-3 py-2 text-left">Commits</th><th class="px-3 py-2 text-left">Additions</th><th class="px-3 py-2 text-left">Deletions</th><th class="px-3 py-2 text-left">Net</th><th class="px-3 py-2 text-left">Avg net/day</th><th class="px-3 py-2 text-left">Days active</th><th class="px-3 py-2 text-left">First</th><th class="px-3 py-2 text-left">Last</th>',
+    '  </tr></thead><tbody></tbody></table>',
+    `  <script>window.__DATA__ = ${payload};</script>`,
+    '  <script>',
+    '    (function(){',
+    '      const D = window.__DATA__;',
+    '      const PALETTE = ["#2563eb","#10b981","#f59e0b","#ef4444","#8b5cf6","#14b8a6","#f43f5e","#84cc16","#06b6d4","#eab308","#22c55e","#a855f7","#3b82f6","#d946ef","#0ea5e9","#34d399","#fb923c","#f97316"];',
+    '      const authorsAll = (D.authorStats || []);',
+    '      const sortedEmails = authorsAll.map(a => (a.email||"").toLowerCase()).sort();',
+    '      const colorMap = new Map(sortedEmails.map((e,i)=>[e, PALETTE[i % PALETTE.length]]));',
+    '      const colorFor = (a) => colorMap.get((a && (a.email||"").toLowerCase())) || PALETTE[0];',
+    '      const fmt = (n)=>n.toLocaleString();',
+    '      const summaryEl = document.getElementById("summary");',
+    '      const period = D.summary.periodStart && D.summary.periodEnd ?',
+    '        new Date(D.summary.periodStart).toISOString().slice(0,10) + " → " + new Date(D.summary.periodEnd).toISOString().slice(0,10) : "n/a";',
+    '      summaryEl.innerHTML = `<p><strong>${fmt(D.summary.totalCommits)}</strong> commits by <strong>${fmt(D.summary.authorsCount)}</strong> authors, +${fmt(D.summary.totalAdditions)} / -${fmt(D.summary.totalDeletions)} lines<br/><small>Period: ${period}</small></p>`;',
+    '',
+    '      // Commits per day (line)',
+    '      const dayLabels = D.commitsByDay.map(x=>x.date);',
+    '      const dayCounts = D.commitsByDay.map(x=>x.count);',
+    '      new Chart(document.getElementById("chart-commits"), {',
+    '        type: "line",',
+    '        data: { labels: dayLabels, datasets: [{ label: "Commits/day", data: dayCounts, borderColor: "#2563eb", backgroundColor: "rgba(37,99,235,.2)", tension: .25, fill: true }]},',
+    '        options: { responsive: true, maintainAspectRatio: false, scales: { x: { ticks: { maxRotation: 0, autoSkip: true }}, y: { beginAtZero: true }}, plugins: { legend: { display: true }}}',
+    '      });',
+    '',
+    '      // Weekly additions/deletions (stacked bar)',
+    '      const weekLabels = D.weekly.map(x=>x.week);',
+    '      const adds = D.weekly.map(x=>x.additions);',
+    '      const dels = D.weekly.map(x=>x.deletions);',
+    '      new Chart(document.getElementById("chart-weekly"), {',
+    '        type: "bar",',
+    '        data: { labels: weekLabels, datasets: [',
+    '          { label: "Additions", data: adds, backgroundColor: "rgba(16,185,129,.7)" },',
+    '          { label: "Deletions", data: dels, backgroundColor: "rgba(239,68,68,.7)" }',
+    '        ]},',
+    '        options: { responsive: true, maintainAspectRatio: false, scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true }}}',
+    '      });',
+    '',
+    '      // Authors (doughnut by commits)',
+    '      const topAuthors = D.authorStats.slice(0, 12);',
+    '      const aLabels = topAuthors.map(a=>a.name || a.email);',
+    '      const aCommits = topAuthors.map(a=>a.commits);',
+    '      new Chart(document.getElementById("chart-authors"), {',
+    '        type: "doughnut",',
+    '        data: { labels: aLabels, datasets: [{ data: aCommits, backgroundColor: topAuthors.map(a=>colorFor(a)) }]},',
+    '        options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { position: "right" }}}',
+    '      });',
+    '',
+    '      // Activity heatmap as bubble chart',
+    '      const bubbleData = [];',
+    '      for (let dow=0; dow<7; dow++) {',
+    '        for (let h=0; h<24; h++) {',
+    '          const c = D.heatmap[dow][h];',
+    '          if (c>0) bubbleData.push({ x: h, y: dow, r: Math.max(2, Math.sqrt(c)*2) });',
+    '        }',
+    '      }',
+    '      new Chart(document.getElementById("chart-heatmap"), {',
+    '        type: "bubble",',
+    '        data: { datasets: [{ label: "Commits", data: bubbleData, backgroundColor: "rgba(37,99,235,.35)", borderColor: "#2563eb" }] },',
+    '        options: { responsive: true, maintainAspectRatio: false, scales: {',
+    '          x: { type: "linear", min: 0, max: 23, ticks: { stepSize: 1 }, title: { display: true, text: "Hour (UTC)" } },',
+    '          y: { type: "linear", min: -0.5, max: 6.5, ticks: { callback: (v)=>{ const i = Math.round(v); const L=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]; return (i>=0 && i<7) ? L[i] : ""; } }, title: { display: true, text: "Weekday" } }',
+    '        }}',
+    '      });',
+    '',
+    '      // Per-author timeline (daily lines) — show adds, dels, net per author',
+    '      const dateLabels = D.dailyDates || [];',
+    '      const byLines = (D.authorStats || []).map(a => ({ ...a, totalLines: (a.additions||0) + (a.deletions||0) }))',
+    '        .sort((a,b) => b.totalLines - a.totalLines);',
+    '      const chosen = byLines.slice(0, 5); // fewer authors since 3 series each',
+    '      const datasets = [];',
+    '      chosen.forEach((a, i) => {',
+    '        const key = (a.email || "").toLowerCase();',
+    '        const pad = (D.perAuthorDaily && D.perAuthorDaily[key]) ? D.perAuthorDaily[key] : null;',
+    '        const base = colorFor(a);',
+    '        const name = a.name || a.email || `Author ${i+1}`;',
+    '        if (pad) {',
+    '          datasets.push(',
+    '            { label: `${name} (adds)`, data: pad.adds, borderColor: base, backgroundColor: base + "33", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 1 },',
+    '            { label: `${name} (dels)`, data: pad.dels, borderColor: base, backgroundColor: base + "22", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 1, borderDash: [6,4] },',
+    '            { label: `${name} (net)`, data: pad.net, borderColor: base, backgroundColor: base + "55", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 2 }',
+    '          );',
+    '        }',
+    '      });',
+    '      const weekendShading = {',
+    '        id: "weekendShading",',
+    '        beforeDatasetsDraw(chart, args, pluginOptions) {',
+    '          const {ctx, chartArea, scales} = chart;',
+    '          if (!chartArea || !scales || !scales.x) return;',
+    '          const x = scales.x;',
+    '          const labels = chart.data.labels || [];',
+    '          if (!labels.length) return;',
+    '          const px = labels.map((_, i) => x.getPixelForValue(i));',
+    '          ctx.save();',
+    '          ctx.fillStyle = (pluginOptions && pluginOptions.color) || "rgba(107,114,128,0.08)";',
+    '          for (let i = 0; i < labels.length; i++) {',
+    '            const d = new Date(labels[i] + "T00:00:00Z");',
+    '            const dow = d.getUTCDay();',
+    '            if (dow === 0 || dow === 6) {',
+    '              const left = i === 0 ? chartArea.left : (px[i-1] + px[i]) / 2;',
+    '              const right = i === labels.length - 1 ? chartArea.right : (px[i] + px[i+1]) / 2;',
+    '              ctx.fillRect(left, chartArea.top, right - left, chartArea.bottom - chartArea.top);',
+    '            }',
+    '          }',
+    '          ctx.restore();',
+    '        }',
+    '      };',
+    '      const tlCtx = document.getElementById("chart-timeline").getContext("2d");',
+    '      new Chart(tlCtx, {',
+    '        type: "line",',
+    '        data: { labels: dateLabels, datasets },',
+    '        plugins: [weekendShading],',
+    '        options: { responsive: true, maintainAspectRatio: false,',
+    '          scales: {',
+    '            x: { ticks: { maxRotation: 0, autoSkip: true } },',
+    '            y: { beginAtZero: true }',
+    '          },',
+    '          plugins: {',
+    '            legend: { position: "bottom" },',
+    '            weekendShading: { color: "rgba(107,114,128,0.08)" }',
+    '          }',
+    '        }',
+    '      });',
+    '',
+    '      // Authors table',
+    '      const tbody = document.querySelector("#authors-table tbody");',
+    '      (D.authorStats).forEach(a => {',
+    '        const tr = document.createElement("tr");',
+    '        tr.innerHTML = `<td class="px-3 py-2">${(a.name||a.email)||""}</td><td class="px-3 py-2">${fmt(a.commits)}</td><td class="px-3 py-2">${fmt(a.additions)}</td><td class="px-3 py-2">${fmt(a.deletions)}</td><td class="px-3 py-2">${fmt(a.net)}</td><td class="px-3 py-2">${(a.avgNetPerDay||0).toFixed(1)}</td><td class="px-3 py-2">${fmt(a.activeDays||0)}</td><td class="px-3 py-2">${a.firstCommit?new Date(a.firstCommit).toISOString().slice(0,10):""}</td><td class="px-3 py-2">${a.lastCommit?new Date(a.lastCommit).toISOString().slice(0,10):""}</td>`;',
+    '        tbody.appendChild(tr);',
+    '      });',
+    '    })();',
+    '  </script>',
+    '</body>',
+    '</html>'
+  ].join('\n');
+}
+
+function buildWeeklyReport(data) {
+  const payload = JSON.stringify(data);
+  return [
+    '<!doctype html>',
+    '<html>',
+    '<head>',
+    '  <meta charset="utf-8" />',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
+    '  <title>Git Insights – Weekly</title>',
+    '  <link rel="preconnect" href="https://cdn.jsdelivr.net" />',
+    '  <script src="https://cdn.tailwindcss.com"></script>',
+    '  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>',
+    '  <style>',
+    '    canvas { background: #fff; }',
+    '  </style>',
+    '</head>',
+    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50">',
+    '  <nav class="mb-6">',
+    '    <ul class="flex items-center gap-4 text-sm">',
+    '      <li><a href="index.html" class="text-gray-600 hover:text-gray-800">Dashboard</a></li>',
+    '      <li><a href="weekly.html" class="text-blue-600 font-semibold">Weekly</a></li>',
+    '      <li><a href="quality.html" class="text-gray-600 hover:text-gray-800">Quality</a></li>',
+    '    </ul>',
+    '  </nav>',
+    '  <h1 class="text-2xl font-semibold mb-1">Weekly breakdown</h1>',
+    '  <p class="text-sm text-gray-500 mb-4">Per-author daily lines (adds, dels, net) and a weekly summary table for authors active in that week.</p>',
+    '  <div id="weeks" class="space-y-8"></div>',
+    `  <script>window.__DATA__ = ${payload};</script>`,
+    '  <script>',
+    '    (function(){',
+    '      const D = window.__DATA__;',
+    '      const PALETTE = ["#2563eb","#10b981","#f59e0b","#ef4444","#8b5cf6","#14b8a6","#f43f5e","#84cc16","#06b6d4","#eab308","#22c55e","#a855f7","#3b82f6","#d946ef","#0ea5e9","#34d399","#fb923c","#f97316"];',
+    '      const authorsAll = (D.authorStats || []);',
+    '      const sortedEmails = authorsAll.map(a => (a.email||"").toLowerCase()).sort();',
+    '      const colorMap = new Map(sortedEmails.map((e,i)=>[e, PALETTE[i % PALETTE.length]]));',
+    '      const colorFor = (a) => colorMap.get((a && (a.email||"").toLowerCase())) || PALETTE[0];',
+    '',
+    '      // ISO week key from YYYY-MM-DD',
+    '      function isoWeekKey(dateStr){',
+    '        const d = new Date(dateStr + "T00:00:00Z");',
+    '        const e = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));',
+    '        e.setUTCDate(e.getUTCDate() + 4 - (e.getUTCDay() || 7));',
+    '        const yearStart = new Date(Date.UTC(e.getUTCFullYear(), 0, 1));',
+    '        const weekNo = Math.ceil((((e - yearStart) / 86400000) + 1) / 7);',
+    '        return `${e.getUTCFullYear()}-W${String(weekNo).padStart(2,"0")}`;',
+    '      }',
+    '',
+    '      // Group daily indices by ISO week',
+    '      const weeks = new Map(); // weekKey -> indices[]',
+    '      (D.dailyDates || []).forEach((date, i) => {',
+    '        const wk = isoWeekKey(date);',
+    '        if (!weeks.has(wk)) weeks.set(wk, []);',
+    '        weeks.get(wk).push(i);',
+    '      });',
+    '      const weekKeys = Array.from(weeks.keys()).sort();',
+    '',
+    '      const weekendShading = {',
+    '        id: "weekendShading",',
+    '        beforeDatasetsDraw(chart, args, pluginOptions) {',
+    '          const {ctx, chartArea, scales} = chart;',
+    '          if (!chartArea || !scales || !scales.x) return;',
+    '          const x = scales.x;',
+    '          const labels = chart.data.labels || [];',
+    '          if (!labels.length) return;',
+    '          const px = labels.map((_, i) => x.getPixelForValue(i));',
+    '          ctx.save();',
+    '          ctx.fillStyle = (pluginOptions && pluginOptions.color) || "rgba(107,114,128,0.08)";',
+    '          for (let i = 0; i < labels.length; i++) {',
+    '            const label = labels[i];',
+    '            const isWeekend = (label && (label.startsWith("Sat") || label.startsWith("Sun"))) || i === 5 || i === 6;',
+    '            if (isWeekend) {',
+    '              const left = i === 0 ? chartArea.left : (px[i-1] + px[i]) / 2;',
+    '              const right = i === labels.length - 1 ? chartArea.right : (px[i] + px[i+1]) / 2;',
+    '              ctx.fillRect(left, chartArea.top, right - left, chartArea.bottom - chartArea.top);',
+    '            }',
+    '          }',
+    '          ctx.restore();',
+    '        }',
+    '      };',
+    '',
+    '      const container = document.getElementById("weeks");',
+    '      weekKeys.forEach((wk, wi) => {',
+    '        const idxs = weeks.get(wk) || [];',
+    '        const dateLabels = idxs.map(i => D.dailyDates[i]);',
+    '        const labels = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];',
+    '        const section = document.createElement("section");',
+    '        section.className = "mb-2";',
+    '        const range = dateLabels.length ? `${dateLabels[0]} → ${dateLabels[dateLabels.length - 1]}` : "";',
+    '        const chartId = `week-chart-${wi}`;',
+    '        section.innerHTML = `',
+    '          <div class="rounded-lg border border-gray-200 bg-white p-3">',
+    '            <div class="flex items-baseline justify-between mb-2">',
+    '              <h2 class="text-lg font-semibold">Week ${wk}</h2>',
+    '              <span class="text-xs text-gray-500">${range}</span>',
+    '            </div>',
+    '            <div class="w-full h-56 sm:h-64 lg:h-72 rounded bg-white"><canvas id="${chartId}" class="w-full h-full"></canvas></div>',
+    '            <div class="mt-4 overflow-x-auto">',
+    '              <table class="table-auto w-full text-sm">',
+    '                <thead class="bg-gray-50"><tr>',
+    '                  <th class="px-3 py-2 text-left">Author</th>',
+    '                  <th class="px-3 py-2 text-left">Additions</th>',
+    '                  <th class="px-3 py-2 text-left">Deletions</th>',
+    '                  <th class="px-3 py-2 text-left">Net</th>',
+    '                  <th class="px-3 py-2 text-left">Avg net/day</th>',
+    '                  <th class="px-3 py-2 text-left">Active days</th>',
+    '                </tr></thead>',
+    '                <tbody></tbody>',
+    '              </table>',
+    '            </div>',
+    '          </div>`;',
+    '        container.appendChild(section);',
+    '',
+    '        const tbody = section.querySelector("tbody");',
+    '        const datasets = [];',
+    '        (D.authorStats || []).forEach(a => {',
+    '          const key = (a.email || "").toLowerCase();',
+    '          const pad = (D.perAuthorDaily && D.perAuthorDaily[key]) ? D.perAuthorDaily[key] : null;',
+    '          if (!pad) return;',
+    '          const adds = Array(7).fill(0);',
+    '          const dels = Array(7).fill(0);',
+    '          const net  = Array(7).fill(0);',
+    '          idxs.forEach(i => {',
+    '            const ds = D.dailyDates[i];',
+    '            const dow = new Date(ds + "T00:00:00Z").getUTCDay(); // 0=Sun..6=Sat',
+    '            const monIdx = (dow + 6) % 7; // 0=Mon..6=Sun',
+    '            adds[monIdx] += pad.adds[i] || 0;',
+    '            dels[monIdx] += pad.dels[i] || 0;',
+    '            net[monIdx]  += pad.net[i]  || 0;',
+    '          });',
+    '          const sumAdds = adds.reduce((s,v)=>s+v,0);',
+    '          const sumDels = dels.reduce((s,v)=>s+v,0);',
+    '          const sumNet  = net.reduce((s,v)=>s+v,0);',
+    '          const activeDays = adds.map((v,ii)=> (v||dels[ii]||net[ii]) ? 1 : 0).reduce((s,v)=>s+v,0);',
+    '          if (sumAdds === 0 && sumDels === 0 && sumNet === 0) return; // skip inactive authors this week',
+    '          const base = colorFor(a);',
+    '          const name = a.name || a.email || "Author";',
+    '          datasets.push(',
+    '            { label: `${name} (adds)`, data: adds, borderColor: base, backgroundColor: base + "33", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 1 },',
+    '            { label: `${name} (dels)`, data: dels, borderColor: base, backgroundColor: base + "22", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 1, borderDash: [6,4] },',
+    '            { label: `${name} (net)`,  data: net,  borderColor: base, backgroundColor: base + "55", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 2 }',
+    '          );',
+    '          const avgNetPerDay = sumNet / Math.max(1, activeDays);',
+    '          const tr = document.createElement("tr");',
+    '          tr.innerHTML = `<td class="px-3 py-2">${name}</td><td class="px-3 py-2">${sumAdds.toLocaleString()}</td><td class="px-3 py-2">${sumDels.toLocaleString()}</td><td class="px-3 py-2">${sumNet.toLocaleString()}</td><td class="px-3 py-2">${avgNetPerDay.toFixed(1)}</td><td class="px-3 py-2">${activeDays}</td>`;',
+    '          tbody.appendChild(tr);',
+    '        });',
+    '',
+    '        const ctx = section.querySelector(`#${chartId}`).getContext("2d");',
+    '        new Chart(ctx, {',
+    '          type: "line",',
+    '          data: { labels, datasets },',
+    '          plugins: [weekendShading],',
+    '          options: { responsive: true, maintainAspectRatio: false,',
+    '            scales: { x: { ticks: { maxRotation: 0, autoSkip: true } }, y: { beginAtZero: true } },',
+    '            plugins: { legend: { position: "bottom" }, weekendShading: { color: "rgba(107,114,128,0.08)" } }',
+    '          }',
+    '        });',
+    '      });',
+    '    })();',
+    '  </script>',
+    '</body>',
+    '</html>'
+  ].join("\n");
+}
+
+function buildQualityReport(data) {
+  const payload = JSON.stringify(data);
+  return [
+    '<!doctype html>',
+    '<html>',
+    '<head>',
+    '  <meta charset="utf-8" />',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
+    '  <title>Git Insights – Quality</title>',
+    '  <link rel="preconnect" href="https://cdn.jsdelivr.net" />',
+    '  <script src="https://cdn.tailwindcss.com"></script>',
+    '  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>',
+    '  <style>canvas{background:#fff;}</style>',
+    '</head>',
+    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50">',
+    '  <nav class="mb-6">',
+    '    <ul class="flex items-center gap-4 text-sm">',
+    '      <li><a href="index.html" class="text-gray-600 hover:text-gray-800">Dashboard</a></li>',
+    '      <li><a href="weekly.html" class="text-gray-600 hover:text-gray-800">Weekly</a></li>',
+    '      <li><a href="quality.html" class="text-blue-600 font-semibold">Quality</a></li>',
+    '    </ul>',
+    '  </nav>',
+    '  <h1 class="text-2xl font-semibold mb-1">Quality insights</h1>',
+    '  <div id="kpis" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 my-4"></div>',
+    '  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">',
+    '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-hist" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-testcode" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2 lg:col-span-2"><canvas id="chart-hotspots" class="w-full h-full"></canvas></div>',
+    '  </div>',
+    '  <h2 class="text-xl font-semibold mt-8 mb-2">Ownership (top 50 low ownership)</h2>',
+    '  <div class="overflow-x-auto"><table id="own-table" class="table-auto w-full text-sm bg-white border border-gray-200 rounded-lg">',
+    '    <thead class="bg-gray-50"><tr>',
+    '      <th class="px-3 py-2 text-left">File</th>',
+    '      <th class="px-3 py-2 text-left">Primary owner</th>',
+    '      <th class="px-3 py-2 text-left">Share</th>',
+    '      <th class="px-3 py-2 text-left">Touches</th>',
+    '      <th class="px-3 py-2 text-left">Authors</th>',
+    '      <th class="px-3 py-2 text-left">Churn</th>',
+    '    </tr></thead><tbody></tbody></table></div>',
+    '  <h2 class="text-xl font-semibold mt-8 mb-2">Temporal coupling (top 30 pairs)</h2>',
+    '  <div class="overflow-x-auto"><table id="couple-table" class="table-auto w-full text-sm bg-white border border-gray-200 rounded-lg">',
+    '    <thead class="bg-gray-50"><tr>',
+    '      <th class="px-3 py-2 text-left">File A</th>',
+    '      <th class="px-3 py-2 text-left">File B</th>',
+    '      <th class="px-3 py-2 text-left">Pair changes</th>',
+    '      <th class="px-3 py-2 text-left">Strength</th>',
+    '    </tr></thead><tbody></tbody></table></div>',
+    `  <script>window.__DATA__ = ${payload};</script>`,
+    '  <script>',
+    '  (function(){',
+    '    const D = window.__DATA__;',
+    '    const Q = D.quality || {};',
+    '    const fmt = n => (n||0).toLocaleString();',
+    '    const PALETTE = ["#2563eb","#10b981","#f59e0b","#ef4444","#8b5cf6","#14b8a6","#f43f5e","#84cc16","#06b6d4","#eab308","#22c55e","#a855f7","#3b82f6","#d946ef","#0ea5e9","#34d399","#fb923c","#f97316"];',
+    '',
+    '    // KPIs',
+    '    const sizes = (Q.commitSizes||[]).slice().sort((a,b)=>a-b);',
+    '    const pick = (p)=> sizes.length? sizes[Math.min(sizes.length-1, Math.floor(p*(sizes.length-1)))] : 0;',
+    '    const median = pick(0.5);',
+    '    const p95 = pick(0.95);',
+    '    const largePct = sizes.length ? (Q.largeCommitCount||0) / sizes.length * 100 : 0;',
+    '    const bugfix = Q.bugfixCount||0;',
+    '    const reverts = Q.revertCount||0;',
+    '    const testPct = (Q.totalTest||0) + (Q.totalCode||0) > 0 ? (Q.totalTest/(Q.totalTest+Q.totalCode))*100 : 0;',
+    '    const kpis = [',
+    '      {label:"Commits", value: fmt(sizes.length)},',
+    '      {label:"Large commits %", value: largePct.toFixed(1)+"%"},',
+    '      {label:"Median size", value: fmt(median)},',
+    '      {label:"P95 size", value: fmt(p95)},',
+    '      {label:"Bug-fix commits", value: fmt(bugfix)},',
+    '      {label:"Reverts", value: fmt(reverts)},',
+    '      {label:"Test churn %", value: testPct.toFixed(1)+"%"}',
+    '    ];',
+    '    const kpisEl = document.getElementById("kpis");',
+    '    kpis.forEach(k=>{',
+    '      const d = document.createElement("div");',
+    '      d.className = "bg-white border border-gray-200 rounded-lg p-3";',
+    '      d.innerHTML = `<div class="text-xs text-gray-500">${k.label}</div><div class="text-lg font-semibold">${k.value}</div>`;',
+    '      kpisEl.appendChild(d);',
+    '    });',
+    '',
+    '    // Histogram of commit sizes',
+    '    const maxVal = Math.max(100, ...sizes);',
+    '    const binSize = Math.max(50, Math.ceil(maxVal/20));',
+    '    const binLabels = [];',
+    '    const binCounts = [];',
+    '    for (let start=0; start<=maxVal; start+=binSize){',
+    '      const end = start + binSize - 1;',
+    '      binLabels.push(`${start}-${end}`);',
+    '      binCounts.push(0);',
+    '    }',
+    '    sizes.forEach(v=>{',
+    '      const idx = Math.min(binCounts.length-1, Math.floor(v/binSize));',
+    '      binCounts[idx]++;',
+    '    });',
+    '    new Chart(document.getElementById("chart-hist"), {',
+    '      type: "bar",',
+    '      data: { labels: binLabels, datasets: [{ label: "Commit count", data: binCounts, backgroundColor: "rgba(37,99,235,.6)" }] },',
+    '      options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true }}}',
+    '    });',
+    '',
+    '    // Weekly test vs code churn',
+    '    const wkLabels = (Q.testChurnWeekly||[]).map(w=>w.week);',
+    '    const testVals = (Q.testChurnWeekly||[]).map(w=>w.test);',
+    '    const codeVals = (Q.testChurnWeekly||[]).map(w=>w.code);',
+    '    new Chart(document.getElementById("chart-testcode"), {',
+    '      type: "bar",',
+    '      data: { labels: wkLabels, datasets: [',
+    '        { label: "Test", data: testVals, backgroundColor: "rgba(99,102,241,.7)" },',
+    '        { label: "Code", data: codeVals, backgroundColor: "rgba(16,185,129,.7)" }',
+    '      ]},',
+    '      options: { responsive: true, maintainAspectRatio: false, scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true }}}',
+    '    });',
+    '',
+    '    // Hotspots top 15',
+    '    const topHot = (Q.hotspots||[]).slice(0,15);',
+    '    new Chart(document.getElementById("chart-hotspots"), {',
+    '      type: "bar",',
+    '      data: { labels: topHot.map(x=>x.path), datasets: [{ label: "Churn (adds+dels)", data: topHot.map(x=>x.churn), backgroundColor: "rgba(244,63,94,.7)" }] },',
+    '      options: { responsive: true, maintainAspectRatio: false, indexAxis: "y", scales: { x: { beginAtZero: true }}}',
+    '    });',
+    '',
+    '    // Ownership table',
+    '    const ownTbody = document.querySelector("#own-table tbody");',
+    '    (Q.ownership||[]).forEach(r => {',
+    '      const tr = document.createElement("tr");',
+    '      const share = (r.primaryShare*100).toFixed(0)+"%";',
+    '      const owner = r.primaryName || r.primaryEmail || "";',
+    '      tr.innerHTML = `<td class="px-3 py-2">${r.path}</td><td class="px-3 py-2">${owner}</td><td class="px-3 py-2">${share}</td><td class="px-3 py-2">${r.touches}</td><td class="px-3 py-2">${r.authorsCount}</td><td class="px-3 py-2">${r.churn.toLocaleString()}</td>`;',
+    '      ownTbody.appendChild(tr);',
+    '    });',
+    '',
+    '    // Coupling table',
+    '    const cTbody = document.querySelector("#couple-table tbody");',
+    '    (Q.coupling||[]).forEach(p => {',
+    '      const tr = document.createElement("tr");',
+    '      tr.innerHTML = `<td class="px-3 py-2">${p.a}</td><td class="px-3 py-2">${p.b}</td><td class="px-3 py-2">${p.pairChanges}</td><td class="px-3 py-2">${(p.strength*100).toFixed(0)}%</td>`;',
+    '      cTbody.appendChild(tr);',
+    '    });',
+    '  })();',
+    '  </script>',
+    '</body>',
+    '</html>'
+  ].join('\n');
+}
+
+(async () => {
+  try {
+    const logText = await getGitLog(repo, {
+      since: args.since,
+      until: args.until,
+      includeMerges: !!args.merges
+    });
+    const commits = parseGitLog(logText);
+    const data = computeAggregates(commits);
+    const html = buildHtmlReport(data);
+    fs.writeFileSync(path.join(outDir, 'index.html'), html, 'utf8');
+    const weeklyHtml = buildWeeklyReport(data);
+    fs.writeFileSync(path.join(outDir, 'weekly.html'), weeklyHtml, 'utf8');
+    const qualityHtml = buildQualityReport(data);
+    fs.writeFileSync(path.join(outDir, 'quality.html'), qualityHtml, 'utf8');
+    console.log(`Report written to ${path.join(outDir, 'index.html')}, ${path.join(outDir, 'weekly.html')} and ${path.join(outDir, 'quality.html')}`);
+  } catch (err) {
+    console.error('Failed to generate report:', err && err.message ? err.message : err);
+    process.exit(1);
+  }
+})();
