@@ -1,0 +1,17 @@
+model: "openai/gpt-5"
+
+auto-commits: false
+commit-prompt: |
+  Write a Conventional Commit message.
+  Format: <type>(<scope>): <summary>
+  Types: feat, fix, refactor, test, docs, chore, perf, ci, build, style.
+  Scope: use a directory or component name if obvious (e.g., "user", "api", "utils").
+  Summary: max 100 chars, imperative mood, no period.
+  Body: only if necessary — 1–2 lines explaining *why*, not the diff.
+  Examples:
+  - feat(auth): add JWT middleware for API routes
+  - fix(user): prevent null pointer on missing profile
+  - test(utils): add cases for validateEmail()
+
+architect: true
+map-tokens: 1024
