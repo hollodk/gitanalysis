@@ -149,6 +149,62 @@ function computeAggregates(commits) {
     return /(^|\/)(test|tests|__tests__|spec|integration)\b/.test(lower) || /\.(test|spec)\./.test(lower);
   };
 
+  // Language & category classification accumulators and helpers
+  const langAdds = new Map(); // lang -> additions
+  const langDels = new Map(); // lang -> deletions
+  const catAdds = new Map();  // category -> additions
+  const catDels = new Map();  // category -> deletions
+  const categoryByWeek = new Map(); // week -> Map(category -> churn)
+
+  const getExt = (p) => {
+    if (!p) return '';
+    const name = p.toLowerCase();
+    const bn = path.basename(name);
+    if (bn === 'makefile' || bn === 'dockerfile') return bn;
+    const idx = name.lastIndexOf('.');
+    return idx >= 0 ? name.slice(idx + 1) : '';
+  };
+
+  function classifyFile(p) {
+    const name = (p || '').toLowerCase();
+    const ext = getExt(p);
+
+    // Images/binaries
+    const img = new Set(['png','jpg','jpeg','gif','svg','webp','bmp','tiff','ico','psd','ai','eps']);
+    const bin = new Set(['pdf','zip','gz','tgz','7z','tar','rar','wasm','class','jar','dll','so','dylib','exe','bin','apk','ipa']);
+    if (img.has(ext) || bin.has(ext)) return { lang: ext || 'binary', category: 'Images/Binary' };
+
+    // Docs
+    const docs = new Set(['md','rst','txt','adoc']);
+    if (docs.has(ext)) return { lang: ext, category: 'Docs' };
+
+    // Config/build/lockfiles
+    const lockfiles = ['yarn.lock','package-lock.json','pnpm-lock.yaml','poetry.lock','pipfile.lock','composer.lock'];
+    if (lockfiles.some(lf => name.endsWith('/' + lf) || name === lf)) return { lang: 'lockfile', category: 'Config' };
+    const buildNames = ['makefile','dockerfile','pom.xml','build.gradle','build.gradle.kts','gradle.properties','cmakelists.txt','workspace','build.bazel','bazel'];
+    if (buildNames.some(bn => name.endsWith('/' + bn) || name === bn)) return { lang: 'build', category: 'Config' };
+    const configExt = new Set(['json','yaml','yml','toml','ini','conf','cfg','properties','editorconfig','eslint','prettierrc','rc']);
+    if (configExt.has(ext) || name.endsWith('.eslintrc.json') || name.endsWith('.prettierrc')) return { lang: ext || 'config', category: 'Config' };
+
+    // Data
+    const dataExt = new Set(['csv','tsv','parquet','avro','ndjson','jsonl']);
+    if (dataExt.has(ext)) return { lang: ext, category: 'Data' };
+
+    // Languages (default to Code)
+    const langMap = {
+      js: 'JavaScript', jsx: 'JavaScript', ts: 'TypeScript', tsx: 'TypeScript',
+      py: 'Python', rb: 'Ruby', php: 'PHP',
+      java: 'Java', kt: 'Kotlin', kts: 'Kotlin', groovy: 'Groovy',
+      cs: 'C#', c: 'C', h: 'C/C++', cpp: 'C++', cxx: 'C++', cc: 'C++', hpp: 'C++', mm: 'Objective-C++', m: 'Objective-C',
+      go: 'Go', rs: 'Rust', swift: 'Swift', scala: 'Scala',
+      sh: 'Shell', bash: 'Shell', zsh: 'Shell', fish: 'Shell', ps1: 'PowerShell',
+      lua: 'Lua', dart: 'Dart', hs: 'Haskell', ex: 'Elixir', exs: 'Elixir', clj: 'Clojure', cljs: 'Clojure',
+      sql: 'SQL', html: 'HTML', xml: 'XML', css: 'CSS', scss: 'SCSS', less: 'Less', vue: 'Vue', svelte: 'Svelte'
+    };
+    const lang = langMap[ext] || (ext ? ext.toUpperCase() : 'Unknown');
+    return { lang, category: 'Code' };
+  }
+
   for (const c of commits) {
     const d = new Date(c.authorDate);
     const dayKey = toISODate(d);
@@ -210,6 +266,24 @@ function computeAggregates(commits) {
       const isTest = isTestFile(f.path);
       const dest = isTest ? testByWeek : codeByWeek;
       dest.set(weekKey, (dest.get(weekKey) || 0) + changed);
+
+      // Language/category accumulation
+      const cls = classifyFile(f.path);
+      const category = isTest ? 'Tests' : cls.category;
+      const langKey = cls.lang;
+
+      // Language totals
+      langAdds.set(langKey, (langAdds.get(langKey) || 0) + f.additions);
+      langDels.set(langKey, (langDels.get(langKey) || 0) + f.deletions);
+
+      // Category totals
+      catAdds.set(category, (catAdds.get(category) || 0) + f.additions);
+      catDels.set(category, (catDels.get(category) || 0) + f.deletions);
+
+      // Weekly category churn (adds+dels)
+      const m = categoryByWeek.get(weekKey) || new Map();
+      m.set(category, (m.get(category) || 0) + changed);
+      categoryByWeek.set(weekKey, m);
     }
 
     // Touch counts and temporal coupling
@@ -320,6 +394,29 @@ function computeAggregates(commits) {
   const totalTest = testChurnWeekly.reduce((s, x) => s + x.test, 0);
   const totalCode = testChurnWeekly.reduce((s, x) => s + x.code, 0);
 
+  const categoryChurn = Array.from(new Set([...catAdds.keys(), ...catDels.keys()]))
+    .map(cat => {
+      const additions = catAdds.get(cat) || 0;
+      const deletions = catDels.get(cat) || 0;
+      return { category: cat, additions, deletions, churn: additions + deletions };
+    })
+    .sort((a, b) => b.churn - a.churn);
+
+  const languageChurn = Array.from(new Set([...langAdds.keys(), ...langDels.keys()]))
+    .map(lang => {
+      const additions = langAdds.get(lang) || 0;
+      const deletions = langDels.get(lang) || 0;
+      return { lang, additions, deletions, churn: additions + deletions };
+    })
+    .sort((a, b) => b.churn - a.churn);
+
+  const weeklyCategory = Array.from(categoryByWeek.keys()).sort().map(week => {
+    const m = categoryByWeek.get(week) || new Map();
+    const obj = { week };
+    for (const [cat, val] of m.entries()) obj[cat] = val;
+    return obj;
+  });
+
   return {
     summary: {
       totalCommits: commits.length,
@@ -335,6 +432,9 @@ function computeAggregates(commits) {
     heatmap,
     dailyDates,
     perAuthorDaily,
+    categoryChurn,
+    languageChurn,
+    weeklyCategory,
     quality: {
       commitSizes,
       largeThreshold: LARGE_THRESHOLD,
@@ -383,6 +483,12 @@ function buildHtmlReport(data) {
     '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-weekly" class="w-full h-full"></canvas></div>',
     '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-authors" class="w-full h-full"></canvas></div>',
     '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-heatmap" class="w-full h-full"></canvas></div>',
+    '  </div>',
+    '  <h2 class="text-xl font-semibold mt-8 mb-2">Change breakdown</h2>',
+    '  <div class="grid grid-cols-1 xl:grid-cols-3 sm:grid-cols-2 gap-6">',
+    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-cat-share" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-lang-top" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-weekly-cat" class="w-full h-full"></canvas></div>',
     '  </div>',
     '  <h2 class="text-xl font-semibold mt-8 mb-2">Per-author timeline</h2>',
     '  <div class="w-full h-[500px] bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-timeline" class="w-full h-full"></canvas></div>',
@@ -453,6 +559,90 @@ function buildHtmlReport(data) {
     '          y: { type: "linear", min: -0.5, max: 6.5, ticks: { callback: (v)=>{ const i = Math.round(v); const L=["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]; return (i>=0 && i<7) ? L[i] : ""; } }, title: { display: true, text: "Weekday" } }',
     '        }}',
     '      });',
+    '',
+    '      // Category share doughnut (by churn = adds + dels)',
+    '      const cat = (D.categoryChurn || []);',
+    '      if (cat.length) {',
+    '        const catLabels = cat.map(x => x.category);',
+    '        const catValues = cat.map(x => x.churn);',
+    '        const catColors = catLabels.map((_, i) => PALETTE[i % PALETTE.length]);',
+    '        new Chart(document.getElementById("chart-cat-share"), {',
+    '          type: "doughnut",',
+    '          data: { labels: catLabels, datasets: [{ data: catValues, backgroundColor: catColors }]},',
+    '          options: {',
+    '            responsive: true, maintainAspectRatio: false,',
+    '            plugins: {',
+    '              legend: { position: "right" },',
+    '              tooltip: {',
+    '                callbacks: {',
+    '                  label: (ctx) => {',
+    '                    const total = ctx.dataset.data.reduce((s,v)=>s+v,0) || 1;',
+    '                    const val = ctx.parsed || 0;',
+    '                    const pct = ((val/total)*100).toFixed(1);',
+    '                    return `${ctx.label}: ${val.toLocaleString()} (${pct}%)`;',
+    '                  }',
+    '                }',
+    '              }',
+    '            }',
+    '          }',
+    '        });',
+    '      }',
+    '',
+    '      // Top languages by churn (horizontal bar)',
+    '      const langsAll = (D.languageChurn || []);',
+    '      if (langsAll.length) {',
+    '        const topN = 12;',
+    '        const langsTop = langsAll.slice(0, topN);',
+    '        const otherSum = langsAll.slice(topN).reduce((s,x)=>s + x.churn, 0);',
+    '        const langLabels = langsTop.map(x => x.lang).concat(otherSum > 0 ? ["Other"] : []);',
+    '        const langValues = langsTop.map(x => x.churn).concat(otherSum > 0 ? [otherSum] : []);',
+    '        const langColors = langLabels.map((_, i) => PALETTE[i % PALETTE.length]);',
+    '        new Chart(document.getElementById("chart-lang-top"), {',
+    '          type: "bar",',
+    '          data: { labels: langLabels, datasets: [{ label: "Changed lines", data: langValues, backgroundColor: langColors }] },',
+    '          options: {',
+    '            responsive: true, maintainAspectRatio: false, indexAxis: "y",',
+    '            scales: { x: { beginAtZero: true } },',
+    '            plugins: {',
+    '              legend: { display: false },',
+    '              tooltip: {',
+    '                callbacks: {',
+    '                  label: (ctx) => `${ctx.parsed.x.toLocaleString()} lines`',
+    '                }',
+    '              }',
+    '            }',
+    '          }',
+    '        });',
+    '      }',
+    '',
+    '      // Weekly categories (stacked)',
+    '      const wkCat = (D.weeklyCategory || []);',
+    '      if (wkCat.length) {',
+    '        const weekLabels = wkCat.map(w => w.week);',
+    '        const catsSet = new Set();',
+    '        wkCat.forEach(w => Object.keys(w).forEach(k => { if (k !== "week") catsSet.add(k); }));',
+    '        const cats = Array.from(catsSet);',
+    '        // Sort categories by total across all weeks (desc)',
+    '        cats.sort((a,b) => {',
+    '          const ta = wkCat.reduce((s,w)=>s + (w[a] || 0), 0);',
+    '          const tb = wkCat.reduce((s,w)=>s + (w[b] || 0), 0);',
+    '          return tb - ta;',
+    '        });',
+    '        const datasets = cats.map((cat, i) => ({',
+    '          label: cat,',
+    '          data: wkCat.map(w => w[cat] || 0),',
+    '          backgroundColor: PALETTE[i % PALETTE.length]',
+    '        }));',
+    '        new Chart(document.getElementById("chart-weekly-cat"), {',
+    '          type: "bar",',
+    '          data: { labels: weekLabels, datasets },',
+    '          options: {',
+    '            responsive: true, maintainAspectRatio: false,',
+    '            scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true } },',
+    '            plugins: { legend: { position: "bottom" } }',
+    '          }',
+    '        });',
+    '      }',
     '',
     '      // Per-author timeline (daily lines) — show adds, dels, net per author',
     '      const dateLabels = D.dailyDates || [];',
