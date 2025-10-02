@@ -352,6 +352,35 @@ function computeAggregates(commits) {
     perAuthorDaily[k].net[idx] += (c.additions - c.deletions);
   }
 
+  // Per-author per-day arrays for included categories only (Code, Tests, Docs)
+  const INCLUDED_CATS = new Set(['Code','Tests','Docs']);
+  const perAuthorDailyIncl = {};
+  for (const [key, a] of authors.entries()) {
+    perAuthorDailyIncl[key] = {
+      name: a.name,
+      email: a.email,
+      adds: Array(dailyDates.length).fill(0),
+      dels: Array(dailyDates.length).fill(0),
+      net: Array(dailyDates.length).fill(0)
+    };
+  }
+  for (const c of commits) {
+    const idx = dateIndex.get(toISODate(new Date(c.authorDate)));
+    if (idx == null) continue;
+    const k = (c.authorEmail || '').toLowerCase();
+    const pad = perAuthorDailyIncl[k];
+    if (!pad) continue;
+    for (const f of c.files) {
+      const cls = classifyFile(f.path);
+      const isT = isTestFile(f.path);
+      const category = isT ? 'Tests' : cls.category;
+      if (!INCLUDED_CATS.has(category)) continue;
+      pad.adds[idx] += f.additions;
+      pad.dels[idx] += f.deletions;
+      pad.net[idx]  += (f.additions - f.deletions);
+    }
+  }
+
   const hotspots = Array.from(filesMap.values())
     .map(e => ({ path: e.path, churn: e.adds + e.dels, touches: e.touches, authorsCount: e.authors.size }))
     .sort((a, b) => b.churn - a.churn)
@@ -432,6 +461,7 @@ function computeAggregates(commits) {
     heatmap,
     dailyDates,
     perAuthorDaily,
+    perAuthorDailyIncl,
     categoryChurn,
     languageChurn,
     weeklyCategory,
@@ -473,6 +503,7 @@ function buildHtmlReport(data) {
     '    <ul class="flex items-center gap-4 text-sm">',
     '      <li><a href="index.html" class="text-blue-600 font-semibold">Dashboard</a></li>',
     '      <li><a href="weekly.html" class="text-gray-600 hover:text-gray-800">Weekly</a></li>',
+    '      <li><a href="weekly-included.html" class="text-gray-600 hover:text-gray-800">Weekly (Code/Tests/Docs)</a></li>',
     '      <li><a href="quality.html" class="text-gray-600 hover:text-gray-800">Quality</a></li>',
     '    </ul>',
     '  </nav>',
@@ -740,6 +771,7 @@ function buildWeeklyReport(data) {
     '    <ul class="flex items-center gap-4 text-sm">',
     '      <li><a href="index.html" class="text-gray-600 hover:text-gray-800">Dashboard</a></li>',
     '      <li><a href="weekly.html" class="text-blue-600 font-semibold">Weekly</a></li>',
+    '      <li><a href="weekly-included.html" class="text-gray-600 hover:text-gray-800">Weekly (Code/Tests/Docs)</a></li>',
     '      <li><a href="quality.html" class="text-gray-600 hover:text-gray-800">Quality</a></li>',
     '    </ul>',
     '  </nav>',
@@ -925,6 +957,213 @@ function buildWeeklyReport(data) {
   ].join("\n");
 }
 
+function buildWeeklyIncludedReport(data) {
+  const payload = JSON.stringify(data);
+  return [
+    '<!doctype html>',
+    '<html>',
+    '<head>',
+    '  <meta charset="utf-8" />',
+    '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
+    '  <title>Git Insights – Weekly (Code/Tests/Docs)</title>',
+    '  <link rel="preconnect" href="https://cdn.jsdelivr.net" />',
+    '  <script src="https://cdn.tailwindcss.com"></script>',
+    '  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>',
+    '  <style>canvas{background:#fff;}</style>',
+    '</head>',
+    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50">',
+    '  <nav class="mb-6">',
+    '    <ul class="flex items-center gap-4 text-sm">',
+    '      <li><a href="index.html" class="text-gray-600 hover:text-gray-800">Dashboard</a></li>',
+    '      <li><a href="weekly.html" class="text-gray-600 hover:text-gray-800">Weekly</a></li>',
+    '      <li><a href="weekly-included.html" class="text-blue-600 font-semibold">Weekly (Code/Tests/Docs)</a></li>',
+    '      <li><a href="quality.html" class="text-gray-600 hover:text-gray-800">Quality</a></li>',
+    '    </ul>',
+    '  </nav>',
+    '  <h1 class="text-2xl font-semibold mb-1">Weekly breakdown – Code, Tests, Docs</h1>',
+    '  <p class="text-sm text-gray-500 mb-4">Per-author daily lines (adds, dels, net) and a weekly summary table for authors active in that week, restricted to Code, Tests, Docs.</p>',
+    '  <div id="weeks" class="space-y-8"></div>',
+    `  <script>window.__DATA__ = ${payload};</script>`,
+    '  <script>',
+    '    (function(){',
+    '      const D = window.__DATA__;',
+    '      const PALETTE = ["#2563eb","#10b981","#f59e0b","#ef4444","#8b5cf6","#14b8a6","#f43f5e","#84cc16","#06b6d4","#eab308","#22c55e","#a855f7","#3b82f6","#d946ef","#0ea5e9","#34d399","#fb923c","#f97316"];',
+    '      const authorsAll = (D.authorStats || []);',
+    '      const sortedEmails = authorsAll.map(a => (a.email||"").toLowerCase()).sort();',
+    '      const colorMap = new Map(sortedEmails.map((e,i)=>[e, PALETTE[i % PALETTE.length]]));',
+    '      const colorFor = (a) => colorMap.get((a && (a.email||"").toLowerCase())) || PALETTE[0];',
+    '      // Category color map (stable across all weeks)',
+    '      const INCLUDED = new Set(["Code","Tests","Docs"]);',
+    '      const allCats = new Set((D.categoryChurn||[]).map(x=>x.category));',
+    '      (D.weeklyCategory||[]).forEach(w => Object.keys(w).forEach(k => { if (k !== "week") allCats.add(k); }));',
+    '      const CAT_LIST = Array.from(allCats).filter(c => INCLUDED.has(c)).sort();',
+    '      const catColorMap = new Map(CAT_LIST.map((c,i)=>[c, PALETTE[i % PALETTE.length]]));',
+    '',
+    '      // ISO week key from YYYY-MM-DD',
+    '      function isoWeekKey(dateStr){',
+    '        const d = new Date(dateStr + "T00:00:00Z");',
+    '        const e = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()));',
+    '        e.setUTCDate(e.getUTCDate() + 4 - (e.getUTCDay() || 7));',
+    '        const yearStart = new Date(Date.UTC(e.getUTCFullYear(), 0, 1));',
+    '        const weekNo = Math.ceil((((e - yearStart) / 86400000) + 1) / 7);',
+    '        return `${e.getUTCFullYear()}-W${String(weekNo).padStart(2,"0")}`;',
+    '      }',
+    '',
+    '      // Group daily indices by ISO week',
+    '      const weeks = new Map();',
+    '      (D.dailyDates || []).forEach((date, i) => {',
+    '        const wk = isoWeekKey(date);',
+    '        if (!weeks.has(wk)) weeks.set(wk, []);',
+    '        weeks.get(wk).push(i);',
+    '      });',
+    '      const weekKeys = Array.from(weeks.keys()).sort();',
+    '',
+    '      const weekendShading = {',
+    '        id: "weekendShading",',
+    '        beforeDatasetsDraw(chart, args, pluginOptions) {',
+    '          const {ctx, chartArea, scales} = chart;',
+    '          if (!chartArea || !scales || !scales.x) return;',
+    '          const x = scales.x;',
+    '          const labels = chart.data.labels || [];',
+    '          if (!labels.length) return;',
+    '          const px = labels.map((_, i) => x.getPixelForValue(i));',
+    '          ctx.save();',
+    '          ctx.fillStyle = (pluginOptions && pluginOptions.color) || "rgba(107,114,128,0.08)";',
+    '          for (let i = 0; i < labels.length; i++) {',
+    '            const isWeekend = i === 5 || i === 6; // Sat/Sun by index',
+    '            if (isWeekend) {',
+    '              const left = i === 0 ? chartArea.left : (px[i-1] + px[i]) / 2;',
+    '              const right = i === labels.length - 1 ? chartArea.right : (px[i] + px[i+1]) / 2;',
+    '              ctx.fillRect(left, chartArea.top, right - left, chartArea.bottom - chartArea.top);',
+    '            }',
+    '          }',
+    '          ctx.restore();',
+    '        }',
+    '      };',
+    '',
+    '      const container = document.getElementById("weeks");',
+    '      weekKeys.forEach((wk, wi) => {',
+    '        const idxs = weeks.get(wk) || [];',
+    '        const dateLabels = idxs.map(i => D.dailyDates[i]);',
+    '        const labels = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];',
+    '        const section = document.createElement("section");',
+    '        section.className = "mb-2";',
+    '        const range = dateLabels.length ? `${dateLabels[0]} → ${dateLabels[dateLabels.length - 1]}` : "";',
+    '        const chartId = `weeki-chart-${wi}`;',
+    '        const pieId = `weeki-pie-${wi}`;',
+    '        section.innerHTML = `',
+    '          <div class="rounded-lg border border-gray-200 bg-white p-3">',
+    '            <div class="flex items-baseline justify-between mb-2">',
+    '              <h2 class="text-lg font-semibold">Week ${wk}</h2>',
+    '              <span class="text-xs text-gray-500">${range}</span>',
+    '            </div>',
+    '            <div class="grid grid-cols-12 gap-3">',
+    '              <div class="col-span-12 lg:col-span-8">',
+    '                <div class="w-full h-56 sm:h-64 lg:h-72 rounded bg-white"><canvas id="${chartId}" class="w-full h-full"></canvas></div>',
+    '              </div>',
+    '              <div class="col-span-12 lg:col-span-4">',
+    '                <div class="w-full h-56 sm:h-64 lg:h-72 rounded bg-white"><canvas id="${pieId}" class="w-full h-full"></canvas></div>',
+    '              </div>',
+    '            </div>',
+    '            <div class="mt-4 overflow-x-auto">',
+    '              <table class="table-auto w-full text-sm">',
+    '                <thead class="bg-gray-50"><tr>',
+    '                  <th class="px-3 py-2 text-left">Author</th>',
+    '                  <th class="px-3 py-2 text-left">Additions</th>',
+    '                  <th class="px-3 py-2 text-left">Deletions</th>',
+    '                  <th class="px-3 py-2 text-left">Net</th>',
+    '                  <th class="px-3 py-2 text-left">Avg net/day</th>',
+    '                  <th class="px-3 py-2 text-left">Active days</th>',
+    '                </tr></thead>',
+    '                <tbody></tbody>',
+    '              </table>',
+    '            </div>',
+    '          </div>`;',
+    '        container.appendChild(section);',
+    '',
+    '        const tbody = section.querySelector("tbody");',
+    '        const datasets = [];',
+    '        (D.authorStats || []).forEach(a => {',
+    '          const key = (a.email || "").toLowerCase();',
+    '          const pad = (D.perAuthorDailyIncl && D.perAuthorDailyIncl[key]) ? D.perAuthorDailyIncl[key] : null;',
+    '          if (!pad) return;',
+    '          const adds = Array(7).fill(0);',
+    '          const dels = Array(7).fill(0);',
+    '          const net  = Array(7).fill(0);',
+    '          idxs.forEach(i => {',
+    '            const ds = D.dailyDates[i];',
+    '            const dow = new Date(ds + "T00:00:00Z").getUTCDay();',
+    '            const monIdx = (dow + 6) % 7;',
+    '            adds[monIdx] += pad.adds[i] || 0;',
+    '            dels[monIdx] += pad.dels[i] || 0;',
+    '            net[monIdx]  += pad.net[i]  || 0;',
+    '          });',
+    '          const sumAdds = adds.reduce((s,v)=>s+v,0);',
+    '          const sumDels = dels.reduce((s,v)=>s+v,0);',
+    '          const sumNet  = net.reduce((s,v)=>s+v,0);',
+    '          const activeDays = adds.map((v,ii)=> (v||dels[ii]||net[ii]) ? 1 : 0).reduce((s,v)=>s+v,0);',
+    '          if (sumAdds === 0 && sumDels === 0 && sumNet === 0) return;',
+    '          const base = colorFor(a);',
+    '          const name = a.name || a.email || "Author";',
+    '          datasets.push(',
+    '            { label: `${name} (adds)`, data: adds, borderColor: base, backgroundColor: base + "33", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 1 },',
+    '            { label: `${name} (dels)`, data: dels, borderColor: base, backgroundColor: base + "22", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 1, borderDash: [6,4] },',
+    '            { label: `${name} (net)`,  data: net,  borderColor: base, backgroundColor: base + "55", tension: 0.25, pointRadius: 0, fill: false, borderWidth: 2 }',
+    '          );',
+    '          const avgNetPerDay = sumNet / Math.max(1, activeDays);',
+    '          const dot = `<span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${base};margin-right:8px;"></span>`;',
+    '          const tr = document.createElement("tr");',
+    '          tr.innerHTML = `<td class="px-3 py-2">${dot}${name}</td><td class="px-3 py-2">${sumAdds.toLocaleString()}</td><td class="px-3 py-2">${sumDels.toLocaleString()}</td><td class="px-3 py-2">${sumNet.toLocaleString()}</td><td class="px-3 py-2">${avgNetPerDay.toFixed(1)}</td><td class="px-3 py-2">${activeDays}</td>`;',
+    '          tbody.appendChild(tr);',
+    '        });',
+    '',
+    '        const ctx = section.querySelector(`#${chartId}`).getContext("2d");',
+    '        new Chart(ctx, {',
+    '          type: "line",',
+    '          data: { labels, datasets },',
+    '          plugins: [weekendShading],',
+    '          options: { responsive: true, maintainAspectRatio: false,',
+    '            scales: { x: { ticks: { maxRotation: 0, autoSkip: true } }, y: { beginAtZero: true } },',
+    '            plugins: { legend: { position: "bottom" }, weekendShading: { color: "rgba(107,114,128,0.08)" } }',
+    '          }',
+    '        });',
+    '',
+    '        // Weekly category breakdown pie (only Code/Tests/Docs)',
+    '        const wkCatObj = (D.weeklyCategory || []).find(w => w.week === wk) || {};',
+    '        const labelsPieAll = Object.keys(wkCatObj).filter(k => k !== "week");',
+    '        const labelsPie = labelsPieAll.filter(k => INCLUDED.has(k));',
+    '        const valuesPie = labelsPie.map(k => wkCatObj[k] || 0);',
+    '        if (labelsPie.length) {',
+    '          const colorsPie = labelsPie.map(k => catColorMap.get(k) || PALETTE[0]);',
+    '          const pieCtx = section.querySelector(`#${pieId}`).getContext("2d");',
+    '          new Chart(pieCtx, {',
+    '            type: "doughnut",',
+    '            data: { labels: labelsPie, datasets: [{ data: valuesPie, backgroundColor: colorsPie }] },',
+    '            options: {',
+    '              responsive: true, maintainAspectRatio: false,',
+    '              plugins: {',
+    '                legend: { position: "bottom" },',
+    '                tooltip: {',
+    '                  callbacks: {',
+    '                    label: (ctx) => {',
+    '                      const total = ctx.dataset.data.reduce((s,v)=>s+v,0) || 1;',
+    '                      const val = ctx.parsed || 0;',
+    '                      const pct = ((val/total)*100).toFixed(1);',
+    '                      return `${ctx.label}: ${val.toLocaleString()} (${pct}%)`;',
+    '                    }',
+    '                  }',
+    '                }',
+    '              }',
+    '            }',
+    '          });',
+    '        }',
+    '      });',
+    '    })();',
+    '  </script>',
+    '</body>',
+    '</html>'
+  ].join('\n');
+}
 function buildQualityReport(data) {
   const payload = JSON.stringify(data);
   return [
@@ -1084,9 +1323,11 @@ function buildQualityReport(data) {
     fs.writeFileSync(path.join(outDir, 'index.html'), html, 'utf8');
     const weeklyHtml = buildWeeklyReport(data);
     fs.writeFileSync(path.join(outDir, 'weekly.html'), weeklyHtml, 'utf8');
+    const weeklyInclHtml = buildWeeklyIncludedReport(data);
+    fs.writeFileSync(path.join(outDir, 'weekly-included.html'), weeklyInclHtml, 'utf8');
     const qualityHtml = buildQualityReport(data);
     fs.writeFileSync(path.join(outDir, 'quality.html'), qualityHtml, 'utf8');
-    console.log(`Report written to ${path.join(outDir, 'index.html')}, ${path.join(outDir, 'weekly.html')} and ${path.join(outDir, 'quality.html')}`);
+    console.log(`Report written to ${path.join(outDir, 'index.html')}, ${path.join(outDir, 'weekly.html')}, ${path.join(outDir, 'weekly-included.html')} and ${path.join(outDir, 'quality.html')}`);
   } catch (err) {
     console.error('Failed to generate report:', err && err.message ? err.message : err);
     process.exit(1);
