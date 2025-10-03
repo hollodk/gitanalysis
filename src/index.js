@@ -39,11 +39,16 @@ fs.mkdirSync(outDir, { recursive: true });
 async function getGitLog(repo, { since, until, includeMerges }) {
   const gitArgs = [
     '-C', repo,
+    '-c', 'core.quotepath=off',
+    '-c', 'log.showSignature=false',
     'log',
     '--all',
     '--no-color',
     '--date=iso-strict',
-    '--pretty=format:%H%x09%an%x09%ae%x09%ad%x09%s',
+    '--use-mailmap',
+    '--find-renames',
+    '-z',
+    '--pretty=format:%x1e%H%x00%an%x00%ae%x00%ad%x00%s%x00',
     '--numstat'
   ];
   if (!includeMerges) gitArgs.push('--no-merges');
@@ -57,7 +62,66 @@ async function getGitLog(repo, { since, until, includeMerges }) {
   return stdout;
 }
 
+function normalizePath(p) {
+  let s = (p || '');
+  s = s.replace(/\\/g, '/'); // windows to posix
+  // brace-style renames: e.g., src/{old => new}/file.js
+  s = s.replace(/\{[^{}]*=>[^{}]*\}/g, (m) => {
+    const inner = m.slice(1, -1);
+    const [from, to] = inner.split('=>').map(x => x.trim());
+    return to || from || '';
+  });
+  // simple renames: old/path => new/path
+  if (s.includes('=>')) {
+    const parts = s.split('=>').map(x => x.trim());
+    s = parts[parts.length - 1];
+  }
+  s = s.replace(/\/+/g, '/'); // collapse slashes
+  s = s.replace(/^\.\//, ''); // strip leading ./
+  return s;
+}
+
+function parseGitLogZ(logText) {
+  const tokens = logText.split('\u0000');
+  const commits = [];
+  let current = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (!tok) continue;
+    if (tok.charCodeAt(0) === 0x1e) {
+      if (current) commits.push(current);
+      const sha = tok.slice(1);
+      const authorName = tokens[i + 1] || '';
+      const authorEmail = tokens[i + 2] || '';
+      const authorDate = tokens[i + 3] || '';
+      const subject = tokens[i + 4] || '';
+      current = { sha, authorName, authorEmail, authorDate, subject, files: [], additions: 0, deletions: 0 };
+      i += 4;
+      continue;
+    }
+    if (!current) continue;
+    const parts = tok.split('\t');
+    if (parts.length >= 3) {
+      const a = parts[0];
+      const d = parts[1];
+      let filePath = parts.slice(2).join('\t');
+      const add = a === '-' ? 0 : parseInt(a, 10) || 0;
+      const del = d === '-' ? 0 : parseInt(d, 10) || 0;
+      filePath = normalizePath(filePath);
+      current.files.push({ path: filePath, additions: add, deletions: del });
+      current.additions += add;
+      current.deletions += del;
+    }
+  }
+  if (current) commits.push(current);
+  return commits;
+}
+
 function parseGitLog(logText) {
+  // short-circuit to -z parser if NUL or record separators are present
+  if (logText.includes('\u0000') || logText.includes('\u001e')) {
+    return parseGitLogZ(logText);
+  }
   const lines = logText.split('\n');
   const commits = [];
   let current = null;
@@ -159,6 +223,15 @@ function computeAggregates(commits) {
   const codeByWeek = new Map(); // week -> changed lines in non-tests
   const emailToName = new Map();
 
+  const byDayAdds = new Map();
+  const byDayDels = new Map();
+
+  const dirChurn = new Map();   // top-level dir -> {adds,dels,touches}
+  const dir2Churn = new Map();  // first two levels -> {adds,dels,touches}
+
+  const perAuthorCategoryTotals = new Map(); // email -> Map(category -> {adds,dels})
+  const commitTypeCounts = new Map();
+
   const isTestFile = (p) => {
     const lower = (p || '').toLowerCase();
     return /(^|\/)(test|tests|__tests__|spec|integration)\b/.test(lower) || /\.(test|spec)\./.test(lower);
@@ -188,6 +261,13 @@ function computeAggregates(commits) {
   function classifyFile(p) {
     const name = (p || '').toLowerCase();
     const ext = getExt(p);
+    const lowerName = (p || '').toLowerCase();
+    // generated/vendor directories and artifacts
+    if (/(^|\/)(node_modules|vendor|dist|build|\.next|\.nuxt|out|public|coverage|\.cache|target|bin|obj)(\/|$)/.test(lowerName)
+        || /\.min\.(js|css)$/.test(lowerName)
+        || /\.map$/.test(lowerName)) {
+      return { lang: 'generated', category: 'Generated' };
+    }
 
     // Images/binaries
     const img = new Set(['png','jpg','jpeg','gif','svg','webp','bmp','tiff','ico','psd','ai','eps']);
@@ -236,6 +316,8 @@ function computeAggregates(commits) {
     addsByWeek.set(weekKey, (addsByWeek.get(weekKey) || 0) + c.additions);
     delsByWeek.set(weekKey, (delsByWeek.get(weekKey) || 0) + c.deletions);
     heatmap[dow][hour] += 1;
+    byDayAdds.set(dayKey, (byDayAdds.get(dayKey) || 0) + c.additions);
+    byDayDels.set(dayKey, (byDayDels.get(dayKey) || 0) + c.deletions);
 
     const key = (c.authorEmail || '').toLowerCase();
     const a = authors.get(key) || {
@@ -265,6 +347,22 @@ function computeAggregates(commits) {
       if (/^revert\b/.test(subj)) revertCount++;
       if (/\b(fix|bug|hotfix|revert|patch)\b/.test(subj)) bugfixCount++;
     }
+    let ctype = null;
+    if (c.subject) {
+      const m = c.subject.match(/^(\w+)(?:\([\w\-.\s\/]+\))?(?:!)?:/);
+      if (m) {
+        ctype = m[1].toLowerCase();
+      } else {
+        const subj = c.subject.toLowerCase();
+        if (/\bfix\b|bug|hotfix/.test(subj)) ctype = 'fix';
+        else if (/\bfeat(ure)?\b/.test(subj)) ctype = 'feat';
+        else if (/\brefactor\b/.test(subj)) ctype = 'refactor';
+        else if (/\bdocs?\b/.test(subj)) ctype = 'docs';
+        else if (/\bchore\b/.test(subj)) ctype = 'chore';
+        else if (/\btest(s)?\b/.test(subj)) ctype = 'test';
+      }
+    }
+    if (ctype) commitTypeCounts.set(ctype, (commitTypeCounts.get(ctype) || 0) + 1);
 
     // Per-file churn, ownership, test vs code churn, and coupling
     const changedSet = new Set();
@@ -291,6 +389,26 @@ function computeAggregates(commits) {
       const cls = classifyFile(f.path);
       const category = isTest ? 'Tests' : cls.category;
       categoriesSet.add(category);
+
+      // per-author category totals
+      let mapCat = perAuthorCategoryTotals.get(key);
+      if (!mapCat) { mapCat = new Map(); perAuthorCategoryTotals.set(key, mapCat); }
+      const tot = mapCat.get(category) || { adds: 0, dels: 0 };
+      tot.adds += f.additions;
+      tot.dels += f.deletions;
+      mapCat.set(category, tot);
+
+      // directory churn (top-level and first two levels)
+      const segs = (f.path || '').split('/').filter(Boolean);
+      const topDir = segs[0] || '(root)';
+      const top2Dir = segs.length >= 2 ? segs.slice(0,2).join('/') : topDir;
+      const updDir = (m, k) => {
+        const o = m.get(k) || { adds: 0, dels: 0, touches: 0 };
+        o.adds += f.additions; o.dels += f.deletions; o.touches += 1;
+        m.set(k, o);
+      };
+      updDir(dirChurn, topDir);
+      updDir(dir2Churn, top2Dir);
 
       // Included categories (Code/Tests/Docs) per-author totals and active days
       if (INCLUDED_CATS.has(category)) {
@@ -370,6 +488,17 @@ function computeAggregates(commits) {
       const includedActiveDays = incDaysSet ? incDaysSet.size : 0;
       const avgNetPerDayIncl = netIncluded / Math.max(1, includedActiveDays);
 
+      const catTotals = perAuthorCategoryTotals.get(emailKey) || new Map();
+      const churnOf = (cat) => {
+        const t = catTotals.get(cat);
+        return t ? (t.adds + t.dels) : 0;
+      };
+      const codeChurn = churnOf('Code');
+      const testChurnA = churnOf('Tests');
+      const docsChurn = churnOf('Docs');
+      const testRatio = (codeChurn + testChurnA) > 0 ? testChurnA / (codeChurn + testChurnA) : 0;
+      const docsRatio = (codeChurn + testChurnA + docsChurn) > 0 ? docsChurn / (codeChurn + testChurnA + docsChurn) : 0;
+
       return {
         ...a,
         net,
@@ -378,7 +507,12 @@ function computeAggregates(commits) {
         delIncluded,
         netIncluded,
         includedActiveDays,
-        avgNetPerDayIncl
+        avgNetPerDayIncl,
+        codeChurn: codeChurn,
+        testChurn: testChurnA,
+        docsChurn: docsChurn,
+        testRatio,
+        docsRatio,
       };
     })
     .sort((x, y) => y.commits - x.commits);
@@ -470,7 +604,7 @@ function computeAggregates(commits) {
     .sort((a, b) => b.churn - a.churn)
     .slice(0, 20);
 
-  const ownership = Array.from(filesMap.values()).map(e => {
+  const ownershipAll = Array.from(filesMap.values()).map(e => {
     let primaryEmail = null, primaryTouches = 0;
     for (const [em, cnt] of e.byAuthor.entries()) {
       if (cnt > primaryTouches) { primaryTouches = cnt; primaryEmail = em; }
@@ -486,16 +620,29 @@ function computeAggregates(commits) {
       authorsCount: e.authors.size,
       churn: e.adds + e.dels
     };
-  }).sort((a, b) => (a.primaryShare - b.primaryShare) || (b.touches - a.touches))
+  });
+  const ownership = ownershipAll.slice()
+    .sort((a, b) => (a.primaryShare - b.primaryShare) || (b.touches - a.touches))
     .slice(0, 50);
 
+  const busFactor = {
+    highOwnership80: ownershipAll.filter(o => o.primaryShare >= 0.8).length,
+    highOwnership90: ownershipAll.filter(o => o.primaryShare >= 0.9).length
+  };
+
+  const MIN_SUPPORT = 3;
   const coupling = Array.from(pairCounts.entries()).map(([k, cnt]) => {
     const [a, b] = k.split('||');
     const ta = fileTouchCount.get(a) || 1;
     const tb = fileTouchCount.get(b) || 1;
+    const confA = cnt / ta;
+    const confB = cnt / tb;
+    const confidence = Math.min(confA, confB);
     const strength = cnt / Math.min(ta, tb);
-    return { a, b, pairChanges: cnt, strength };
-  }).sort((x, y) => y.pairChanges - x.pairChanges)
+    const score = confidence * cnt;
+    return { a, b, pairChanges: cnt, ta, tb, confA, confB, confidence, strength, score };
+  }).filter(x => x.pairChanges >= MIN_SUPPORT)
+    .sort((x, y) => y.score - x.score)
     .slice(0, 30);
 
   const weekKeysQC = Array.from(new Set([...testByWeek.keys(), ...codeByWeek.keys()])).sort();
@@ -530,6 +677,29 @@ function computeAggregates(commits) {
     return obj;
   });
 
+  const sizesSorted = commitSizes.slice().sort((a,b)=>a-b);
+  const pickQ = (p) => sizesSorted.length ? sizesSorted[Math.floor(p*(sizesSorted.length-1))] : 0;
+  const largeThresholdDynamic = pickQ(0.9);
+  const largeCommitCountDynamic = commitSizes.filter(s => s > largeThresholdDynamic).length;
+
+  const dailyAddsDels = Array.from(new Set([...byDayAdds.keys(), ...byDayDels.keys()]))
+    .sort()
+    .map(date => ({ date, additions: byDayAdds.get(date) || 0, deletions: byDayDels.get(date) || 0 }));
+
+  const directoryChurnTop = Array.from(dirChurn.entries())
+    .map(([dir, v]) => ({ dir, additions: v.adds, deletions: v.dels, churn: v.adds + v.dels, touches: v.touches }))
+    .sort((a,b) => b.churn - a.churn)
+    .slice(0, 20);
+
+  const directory2ChurnTop = Array.from(dir2Churn.entries())
+    .map(([dir, v]) => ({ dir, additions: v.adds, deletions: v.dels, churn: v.adds + v.dels, touches: v.touches }))
+    .sort((a,b) => b.churn - a.churn)
+    .slice(0, 20);
+
+  const commitTypes = Array.from(commitTypeCounts.entries())
+    .map(([type, count]) => ({ type, count }))
+    .sort((a,b) => b.count - a.count);
+
   return {
     summary: {
       totalCommits: commits.length,
@@ -540,6 +710,7 @@ function computeAggregates(commits) {
       authorsCount: authorStats.length
     },
     commitsByDay,
+    dailyAddsDels,
     weekly,
     authorStats,
     heatmap,
@@ -555,11 +726,17 @@ function computeAggregates(commits) {
       commitSizes,
       largeThreshold: LARGE_THRESHOLD,
       largeCommitCount,
+      largeThresholdDynamic,
+      largeCommitCountDynamic,
       bugfixCount,
       revertCount,
+      commitTypes,
       hotspots,
       ownership,
       coupling,
+      directoryChurnTop,
+      directory2ChurnTop,
+      busFactor,
       testChurnWeekly,
       totalTest,
       totalCode
@@ -597,6 +774,7 @@ function buildHtmlReport(data) {
     '  <div class="grid grid-cols-1 sm:grid-cols-2 gap-6">',
     '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-commits" class="w-full h-full"></canvas></div>',
     '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-weekly" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-daily-adds" class="w-full h-full"></canvas></div>',
     '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-authors" class="w-full h-full"></canvas></div>',
     '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-heatmap" class="w-full h-full"></canvas></div>',
     '  </div>',
@@ -651,6 +829,24 @@ function buildHtmlReport(data) {
     '        ]},',
     '        options: { responsive: true, maintainAspectRatio: false, scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true }}}',
     '      });',
+    '',
+    '      // Daily additions/deletions (stacked bar)',
+    '      const dayAD = D.dailyAddsDels || [];',
+    '      if (dayAD.length) {',
+    '        const dayADLabels = dayAD.map(x=>x.date);',
+    '        const dayAdds = dayAD.map(x=>x.additions);',
+    '        const dayDels = dayAD.map(x=>x.deletions);',
+    '        new Chart(document.getElementById("chart-daily-adds"), {',
+    '          type: "bar",',
+    '          data: { labels: dayADLabels, datasets: [',
+    '            { label: "Additions", data: dayAdds, backgroundColor: "rgba(16,185,129,.7)" },',
+    '            { label: "Deletions", data: dayDels, backgroundColor: "rgba(239,68,68,.7)" }',
+    '          ]},',
+    '          options: { responsive: true, maintainAspectRatio: false,',
+    '            scales: { x: { stacked: true, ticks: { maxRotation: 0, autoSkip: true } }, y: { stacked: true, beginAtZero: true } }',
+    '          }',
+    '        });',
+    '      }',
     '',
     '      // Authors (doughnut by commits)',
     '      const topAuthors = D.authorStats.slice(0, 12);',
@@ -1175,6 +1371,7 @@ function buildQualityReport(data) {
     '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-hist" class="w-full h-full"></canvas></div>',
     '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-testcode" class="w-full h-full"></canvas></div>',
     '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2 lg:col-span-2"><canvas id="chart-hotspots" class="w-full h-full"></canvas></div>',
+    '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2 lg:col-span-2"><canvas id="chart-dirchurn" class="w-full h-full"></canvas></div>',
     '  </div>',
     '  <h2 class="text-xl font-semibold mt-8 mb-2">Ownership (top 50 low ownership)</h2>',
     '  <div class="overflow-x-auto"><table id="own-table" class="table-auto w-full text-sm bg-white border border-gray-200 rounded-lg">',
@@ -1216,9 +1413,12 @@ function buildQualityReport(data) {
     '      {label:"Large commits %", value: largePct.toFixed(1)+"%"},',
     '      {label:"Median size", value: fmt(median)},',
     '      {label:"P95 size", value: fmt(p95)},',
+    '      {label:"Large >P90 count", value: fmt(Q.largeCommitCountDynamic||0)},',
     '      {label:"Bug-fix commits", value: fmt(bugfix)},',
     '      {label:"Reverts", value: fmt(reverts)},',
-    '      {label:"Test churn %", value: testPct.toFixed(1)+"%"}',
+    '      {label:"Test churn %", value: testPct.toFixed(1)+"%"},',
+    '      {label:"High owner files ≥80%", value: fmt((Q.busFactor&&Q.busFactor.highOwnership80)||0)},',
+    '      {label:"High owner files ≥90%", value: fmt((Q.busFactor&&Q.busFactor.highOwnership90)||0)}',
     '    ];',
     '    const kpisEl = document.getElementById("kpis");',
     '    kpis.forEach(k=>{',
@@ -1268,6 +1468,19 @@ function buildQualityReport(data) {
     '      data: { labels: topHot.map(x=>x.path), datasets: [{ label: "Churn (adds+dels)", data: topHot.map(x=>x.churn), backgroundColor: "rgba(244,63,94,.7)" }] },',
     '      options: { responsive: true, maintainAspectRatio: false, indexAxis: "y", scales: { x: { beginAtZero: true }}}',
     '    });',
+    '',
+    '    // Top directories by churn',
+    '    const dirTop = (Q.directoryChurnTop||[]);',
+    '    if (dirTop.length) {',
+    '      new Chart(document.getElementById("chart-dirchurn"), {',
+    '        type: "bar",',
+    '        data: {',
+    '          labels: dirTop.map(x=>x.dir),',
+    '          datasets: [{ label: "Churn (adds+dels)", data: dirTop.map(x=>x.churn), backgroundColor: "rgba(37,99,235,.7)" }]',
+    '        },',
+    '        options: { responsive: true, maintainAspectRatio: false, indexAxis: "y", scales: { x: { beginAtZero: true } } }',
+    '      });',
+    '    }',
     '',
     '    // Ownership table',
     '    const ownTbody = document.querySelector("#own-table tbody");',
