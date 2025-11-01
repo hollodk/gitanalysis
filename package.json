@@ -7,11 +7,11 @@
   "private": true,
   "description": "CLI to generate a static HTML report with charts and tables for a local git repository",
   "scripts": {
-    "beastscan": "node src/index.js --last-full-month --repo ../beastscan-v2",
-    "cbi": "node src/index.js --last-full-month --repo ../../cbi/cbi_vue",
-    "clubmaster": "node src/index.js --last-full-month --repo ../../symfony/clubmaster",
-    "visionapp": "node src/index.js --last-full-month --repo ../visionapp",
-    "visionappserver": "node src/index.js --last-full-month --repo ../../symfony/visionapp-server"
+    "beastscan": "node src/index.js --repo ../beastscan-v2",
+    "cbi": "node src/index.js --repo ../../cbi/cbi_vue",
+    "clubmaster": "node src/index.js --repo ../../symfony/clubmaster",
+    "visionapp": "node src/index.js --repo ../visionapp",
+    "visionappserver": "node src/index.js --repo ../../symfony/visionapp-server"
   },
   "engines": {
     "node": ">=16"

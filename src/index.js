@@ -200,7 +200,7 @@ function getLastFullMonthRangeUTC() {
   };
 }
 
-function computeAggregates(commits) {
+function computeAggregates(commits, opts = {}) {
   const byDay = new Map();
   const addsByWeek = new Map();
   const delsByWeek = new Map();
@@ -221,6 +221,7 @@ function computeAggregates(commits) {
   const pairCounts = new Map(); // "a||b" -> pair changes count
   const testByWeek = new Map(); // week -> changed lines in tests
   const codeByWeek = new Map(); // week -> changed lines in non-tests
+  const weeklyAuthors = new Map(); // week -> Set(authorEmail)
   const emailToName = new Map();
 
   const byDayAdds = new Map();
@@ -337,6 +338,11 @@ function computeAggregates(commits) {
     if (!a.firstCommit || new Date(c.authorDate) < new Date(a.firstCommit)) a.firstCommit = c.authorDate;
     if (!a.lastCommit || new Date(c.authorDate) > new Date(a.lastCommit)) a.lastCommit = c.authorDate;
     authors.set(key, a);
+
+    // Weekly active authors
+    const wa = weeklyAuthors.get(weekKey) || new Set();
+    wa.add(key);
+    weeklyAuthors.set(weekKey, wa);
 
     // Per-commit quality metrics
     const commitSize = c.additions + c.deletions;
@@ -472,6 +478,12 @@ function computeAggregates(commits) {
     week,
     additions: addsByWeek.get(week) || 0,
     deletions: delsByWeek.get(week) || 0
+  }));
+
+  const weeksAll = Array.from(new Set([...weeks, ...weeklyAuthors.keys()])).sort();
+  const weeklyActiveAuthors = weeksAll.map(week => ({
+    week,
+    authors: (weeklyAuthors.get(week) && weeklyAuthors.get(week).size) || 0
   }));
 
   const authorStats = Array.from(authors.entries())
@@ -630,6 +642,15 @@ function computeAggregates(commits) {
     highOwnership90: ownershipAll.filter(o => o.primaryShare >= 0.9).length
   };
 
+  const riskFilesAll = ownershipAll.slice().map(o => ({
+    path: o.path,
+    churn: o.churn,
+    primaryShare: o.primaryShare,
+    touches: o.touches,
+    authorsCount: o.authorsCount,
+    risk: o.churn * (1 - o.primaryShare)
+  })).sort((a,b) => b.risk - a.risk);
+
   const MIN_SUPPORT = 3;
   const coupling = Array.from(pairCounts.entries()).map(([k, cnt]) => {
     const [a, b] = k.split('||');
@@ -682,9 +703,40 @@ function computeAggregates(commits) {
   const largeThresholdDynamic = pickQ(0.9);
   const largeCommitCountDynamic = commitSizes.filter(s => s > largeThresholdDynamic).length;
 
-  const dailyAddsDels = Array.from(new Set([...byDayAdds.keys(), ...byDayDels.keys()]))
-    .sort()
-    .map(date => ({ date, additions: byDayAdds.get(date) || 0, deletions: byDayDels.get(date) || 0 }));
+  const parseMaybeDate = (s) => {
+    if (!s) return null;
+    const d = new Date(s);
+    return isNaN(d.getTime()) ? null : d;
+  };
+
+  const dailyAddsDels = [];
+  {
+    const startPref = parseMaybeDate(opts.displayStartISO);
+    const endPref = parseMaybeDate(opts.displayEndISO);
+    const rangeStart = startPref || firstDate;
+    const rangeEnd = endPref || lastDate;
+    if (rangeStart && rangeEnd) {
+      const cur = new Date(Date.UTC(rangeStart.getUTCFullYear(), rangeStart.getUTCMonth(), rangeStart.getUTCDate()));
+      const end = new Date(Date.UTC(rangeEnd.getUTCFullYear(), rangeEnd.getUTCMonth(), rangeEnd.getUTCDate()));
+      for (; cur <= end; cur.setUTCDate(cur.getUTCDate() + 1)) {
+        const dateStr = cur.toISOString().slice(0, 10);
+        dailyAddsDels.push({
+          date: dateStr,
+          additions: byDayAdds.get(dateStr) || 0,
+          deletions: byDayDels.get(dateStr) || 0
+        });
+      }
+    }
+  }
+
+  const cumulativeGrowthDaily = (() => {
+    let acc = 0;
+    return (dailyAddsDels || []).map(d => {
+      const net = (d.additions || 0) - (d.deletions || 0);
+      acc += net;
+      return { date: d.date, net, cumulative: acc };
+    });
+  })();
 
   const directoryChurnTop = Array.from(dirChurn.entries())
     .map(([dir, v]) => ({ dir, additions: v.adds, deletions: v.dels, churn: v.adds + v.dels, touches: v.touches }))
@@ -711,7 +763,9 @@ function computeAggregates(commits) {
     },
     commitsByDay,
     dailyAddsDels,
+    cumulativeGrowthDaily,
     weekly,
+    weeklyActiveAuthors,
     authorStats,
     heatmap,
     dailyDates,
@@ -739,7 +793,8 @@ function computeAggregates(commits) {
       busFactor,
       testChurnWeekly,
       totalTest,
-      totalCode
+      totalCode,
+      riskFiles: riskFilesAll.slice(0, 200)
     }
   };
 }
@@ -761,7 +816,7 @@ function buildHtmlReport(data) {
     '    canvas { background: #fff; }',
     '  </style>',
     '</head>',
-    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50">',
+    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50 space-y-6">',
     '  <nav class="mb-6">',
     '    <ul class="flex items-center gap-4 text-sm">',
     '      <li><a href="index.html" class="text-blue-600 font-semibold">Dashboard</a></li>',
@@ -772,21 +827,23 @@ function buildHtmlReport(data) {
     '  <h1 class="text-2xl font-semibold mb-1">Git Insights <span class="text-gray-500 text-base align-middle">(static report)</span></h1>',
     '  <div id="summary"></div>',
     '  <div class="grid grid-cols-1 sm:grid-cols-2 gap-6">',
-    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-commits" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-weekly" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-daily-adds" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-authors" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-heatmap" class="w-full h-full"></canvas></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-commits" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-weekly" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-daily-adds" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-active-authors" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-growth" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-authors" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-heatmap" class="w-full h-full"></canvas></div></div>',
     '  </div>',
     '  <h2 class="text-xl font-semibold mt-8 mb-2">Change breakdown</h2>',
     '  <div class="grid grid-cols-1 xl:grid-cols-3 sm:grid-cols-2 gap-6">',
-    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-cat-share" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-lang-top" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-40 sm:h-48 lg:h-56 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-weekly-cat" class="w-full h-full"></canvas></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-cat-share" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-lang-top" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-40 sm:h-48 lg:h-56"><canvas id="chart-weekly-cat" class="w-full h-full"></canvas></div></div>',
     '  </div>',
     '  <h2 class="text-xl font-semibold mt-8 mb-2">Filtered by categories</h2>',
     '  <div id="cat-filter" class="flex flex-wrap gap-3 mb-3"></div>',
-    '  <div class="w-full h-[500px] bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-timeline-filtered" class="w-full h-full"></canvas></div>',
+    '  <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-[500px]"><canvas id="chart-timeline-filtered" class="w-full h-full"></canvas></div></div>',
     '  <h3 class="text-lg font-semibold mt-6 mb-2">Top Authors (filtered)</h3>',
     '  <table id="authors-table-filtered" class="table-auto w-full bg-white border border-gray-200 rounded-lg overflow-hidden text-sm"><thead class="bg-gray-50"><tr>',
     '    <th class="px-3 py-2 text-left">Author</th><th class="px-3 py-2 text-left">Additions</th><th class="px-3 py-2 text-left">Deletions</th><th class="px-3 py-2 text-left">Net</th><th class="px-3 py-2 text-left">Avg net/day</th><th class="px-3 py-2 text-left">Active days</th>',
@@ -807,6 +864,41 @@ function buildHtmlReport(data) {
     '      const period = D.summary.periodStart && D.summary.periodEnd ?',
     '        new Date(D.summary.periodStart).toISOString().slice(0,10) + " → " + new Date(D.summary.periodEnd).toISOString().slice(0,10) : "n/a";',
     '      summaryEl.innerHTML = `<p><strong>${fmt(D.summary.totalCommits)}</strong> commits by <strong>${fmt(D.summary.authorsCount)}</strong> authors, +${fmt(D.summary.totalAdditions)} / -${fmt(D.summary.totalDeletions)} lines<br/><small>Period: ${period}</small></p>`;',
+    '      // Chart captions helper',
+    '      function addCaption(canvasId, title, desc) {',
+    '        const el = document.getElementById(canvasId);',
+    '        if (!el) return;',
+    '        const card = el.closest(".chart-card") || el.parentElement;',
+    '        const area = el.closest(".chart-area") || el;',
+    '        if (!card || !area) return;',
+    '        const cap = document.createElement("div");',
+    '        cap.className = "mb-2";',
+    '        cap.innerHTML = `<div class="text-xs font-semibold text-gray-800">${title}</div><div class="text-[11px] text-gray-500">${desc}</div>`;',
+    '        card.insertBefore(cap, area);',
+    '        el.setAttribute("title", desc);',
+    '      }',
+    '      function addNoteBefore(id, title, desc) {',
+    '        const el = document.getElementById(id);',
+    '        if (!el || !el.parentElement) return;',
+    '        const note = document.createElement("div");',
+    '        note.className = "text-xs text-gray-600 mb-2";',
+    '        note.innerHTML = `<strong class="text-gray-800">${title}:</strong> ${desc}`;',
+    '        el.parentElement.insertBefore(note, el);',
+    '      }',
+    '',
+    '      // Captions for the dashboard charts and sections',
+    '      addCaption("chart-commits", "Commits/day", "Overall commit activity by day. Useful for spotting cadence, peaks and quiet periods.");',
+    '      addCaption("chart-weekly", "Weekly additions/deletions", "Weekly churn in lines added and removed. High churn weeks often indicate major changes or refactors.");',
+    '      addCaption("chart-daily-adds", "Daily additions/deletions", "Daily churn (adds vs deletions). Shows bursts and quiet days.");',
+    '      addCaption("chart-active-authors", "Active contributors/week", "Unique authors active each ISO week. Tracks team load, onboarding and holidays.");',
+    '      addCaption("chart-growth", "Cumulative net lines", "Running total of net lines (adds minus deletions). Reveals growth vs cleanup trends.");',
+    '      addCaption("chart-authors", "Top authors by commits", "Share of commits among top authors in the selected period.");',
+    '      addCaption("chart-heatmap", "Activity heatmap (UTC)", "Commit times by weekday and hour (UTC). Highlights working patterns and off-hours activity.");',
+    '      addCaption("chart-cat-share", "Category share", "Share of change by category (Code, Tests, Docs, etc.). Useful for investment mix.");',
+    '      addCaption("chart-lang-top", "Top languages by churn", "Languages with the most changed lines (adds+deletions).");',
+    '      addCaption("chart-weekly-cat", "Weekly category breakdown", "Category churn stacked by ISO week to show how focus changes.");',
+    '      addCaption("chart-timeline-filtered", "Timeline (filtered categories)", "Per-author adds, deletions and net limited to selected categories. Compare contributors over time.");',
+    '      addNoteBefore("authors-table-filtered", "Top Authors (filtered)", "Aggregated adds, deletions and net for the selected categories. Avg net/day = net divided by days with any change.");',
     '',
     '      // Commits per day (line)',
     '      const dayLabels = D.commitsByDay.map(x=>x.date);',
@@ -830,6 +922,18 @@ function buildHtmlReport(data) {
     '        options: { responsive: true, maintainAspectRatio: false, scales: { x: { stacked: true }, y: { stacked: true, beginAtZero: true }}}',
     '      });',
     '',
+    '      // Active contributors per week (line)',
+    '      const wkActive = D.weeklyActiveAuthors || [];',
+    '      if (wkActive.length) {',
+    '        const aaLabels = wkActive.map(x => x.week);',
+    '        const aaValues = wkActive.map(x => x.authors);',
+    '        new Chart(document.getElementById("chart-active-authors"), {',
+    '          type: "line",',
+    '          data: { labels: aaLabels, datasets: [{ label: "Active contributors/week", data: aaValues, borderColor: "#8b5cf6", backgroundColor: "rgba(139,92,246,.2)", tension: .25, fill: true }] },',
+    '          options: { responsive: true, maintainAspectRatio: false, scales: { y: { beginAtZero: true }}, plugins: { legend: { display: true } } }',
+    '        });',
+    '      }',
+    '',
     '      // Daily additions/deletions (stacked bar)',
     '      const dayAD = D.dailyAddsDels || [];',
     '      if (dayAD.length) {',
@@ -845,6 +949,18 @@ function buildHtmlReport(data) {
     '          options: { responsive: true, maintainAspectRatio: false,',
     '            scales: { x: { stacked: true, ticks: { maxRotation: 0, autoSkip: true } }, y: { stacked: true, beginAtZero: true } }',
     '          }',
+    '        });',
+    '      }',
+    '',
+    '      // Cumulative net lines (line)',
+    '      const cg = D.cumulativeGrowthDaily || [];',
+    '      if (cg.length) {',
+    '        const cgLabels = cg.map(x => x.date);',
+    '        const cgVals = cg.map(x => x.cumulative);',
+    '        new Chart(document.getElementById("chart-growth"), {',
+    '          type: "line",',
+    '          data: { labels: cgLabels, datasets: [{ label: "Cumulative net lines", data: cgVals, borderColor: "#0ea5e9", backgroundColor: "rgba(14,165,233,.2)", tension: .25, fill: true }] },',
+    '          options: { responsive: true, maintainAspectRatio: false, scales: { x: { ticks: { maxRotation: 0, autoSkip: true } }, y: { beginAtZero: true }}, plugins: { legend: { display: true } } }',
     '        });',
     '      }',
     '',
@@ -1113,7 +1229,7 @@ function buildWeeklyReport(data) {
     '    canvas { background: #fff; }',
     '  </style>',
     '</head>',
-    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50">',
+    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50 space-y-6">',
     '  <nav class="mb-6">',
     '    <ul class="flex items-center gap-4 text-sm">',
     '      <li><a href="index.html" class="text-gray-600 hover:text-gray-800">Dashboard</a></li>',
@@ -1139,6 +1255,25 @@ function buildWeeklyReport(data) {
     '      (D.weeklyCategory||[]).forEach(w => Object.keys(w).forEach(k => { if (k !== "week") allCats.add(k); }));',
     '      const CAT_LIST = Array.from(allCats).sort();',
     '      const catColorMap = new Map(CAT_LIST.map((c,i)=>[c, PALETTE[i % PALETTE.length]]));',
+    '      // Captions helper for per-week sections',
+    '      function addCaptionEl(el, title, desc) {',
+    '        if (!el) return;',
+    '        const area = el.closest(".chart-area") || el;',
+    '        const container = area.parentElement;',
+    '        if (!container) return;',
+    '        const cap = document.createElement("div");',
+    '        cap.className = "mb-2";',
+    '        cap.innerHTML = `<div class="text-xs font-semibold text-gray-800">${title}</div><div class="text-[11px] text-gray-500">${desc}</div>`;',
+    '        container.insertBefore(cap, area);',
+    '        el.setAttribute("title", desc);',
+    '      }',
+    '      function addNoteBeforeEl(el, title, desc) {',
+    '        if (!el || !el.parentElement) return;',
+    '        const note = document.createElement("div");',
+    '        note.className = "text-xs text-gray-600 mb-2";',
+    '        note.innerHTML = `<strong class="text-gray-800">${title}:</strong> ${desc}`;',
+    '        el.parentElement.insertBefore(note, el);',
+    '      }',
     '',
     '      // ISO week key from YYYY-MM-DD',
     '      function isoWeekKey(dateStr){',
@@ -1232,22 +1367,22 @@ function buildWeeklyReport(data) {
     '          const dateLabels = idxs.map(i => D.dailyDates[i]);',
     '          const labels = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];',
     '          const section = document.createElement("section");',
-    '          section.className = "mb-2";',
+    '          section.className = "mb-4";',
     '          const range = dateLabels.length ? `${dateLabels[0]} → ${dateLabels[dateLabels.length - 1]}` : "";',
     '          const chartId = `week-chart-${wi}`;',
     '          const pieId = `week-pie-${wi}`;',
     '          section.innerHTML = `',
-    '            <div class="rounded-lg border border-gray-200 bg-white p-3">',
+    '            <div class="chart-card rounded-lg border border-gray-200 bg-white p-3 space-y-3 overflow-hidden">',
     '              <div class="flex items-baseline justify-between mb-2">',
     '                <h2 class="text-lg font-semibold">Week ${wk}</h2>',
     '                <span class="text-xs text-gray-500">${range}</span>',
     '              </div>',
     '              <div class="grid grid-cols-12 gap-3">',
     '                <div class="col-span-12 lg:col-span-8">',
-    '                  <div class="w-full h-56 sm:h-64 lg:h-72 rounded bg-white"><canvas id="${chartId}" class="w-full h-full"></canvas></div>',
+    '                  <div class="chart-area w-full h-56 sm:h-64 lg:h-72"><canvas id="${chartId}" class="w-full h-full"></canvas></div>',
     '                </div>',
     '                <div class="col-span-12 lg:col-span-4">',
-    '                  <div class="w-full h-56 sm:h-64 lg:h-72 rounded bg-white"><canvas id="${pieId}" class="w-full h-full"></canvas></div>',
+    '                  <div class="chart-area w-full h-56 sm:h-64 lg:h-72"><canvas id="${pieId}" class="w-full h-full"></canvas></div>',
     '                </div>',
     '              </div>',
     '              <div class="mt-4 overflow-x-auto">',
@@ -1265,6 +1400,19 @@ function buildWeeklyReport(data) {
     '              </div>',
     '            </div>`;',
     '          container.appendChild(section);',
+    '          // Add captions',
+    '          addCaptionEl(section.querySelector(`#${chartId}`),',
+    '            "Per-author daily lines (filtered)",',
+    '            "Adds, deletions and net per day (Mon–Sun) for active authors in the week, limited to selected categories."',
+    '          );',
+    '          addCaptionEl(section.querySelector(`#${pieId}`),',
+    '            "Weekly category breakdown (filtered)",',
+    '            "Churn composition by category for this ISO week."',
+    '          );',
+    '          addNoteBeforeEl(section.querySelector("table"),',
+    '            "Weekly per-author table",',
+    '            "Aggregated weekly stats for authors active in this week. Avg net/day = net divided by days with any change (Mon–Sun)."',
+    '          );',
     '',
     '          const tbody = section.querySelector("tbody");',
     '          const datasets = [];',
@@ -1357,7 +1505,7 @@ function buildQualityReport(data) {
     '  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>',
     '  <style>canvas{background:#fff;}</style>',
     '</head>',
-    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50">',
+    '<body class="font-sans text-gray-800 max-w-screen-2xl mx-auto p-6 bg-gray-50 space-y-6">',
     '  <nav class="mb-6">',
     '    <ul class="flex items-center gap-4 text-sm">',
     '      <li><a href="index.html" class="text-gray-600 hover:text-gray-800">Dashboard</a></li>',
@@ -1368,10 +1516,11 @@ function buildQualityReport(data) {
     '  <h1 class="text-2xl font-semibold mb-1">Quality insights</h1>',
     '  <div id="kpis" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 my-4"></div>',
     '  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">',
-    '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-hist" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2"><canvas id="chart-testcode" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2 lg:col-span-2"><canvas id="chart-hotspots" class="w-full h-full"></canvas></div>',
-    '    <div class="w-full h-64 bg-white border border-gray-200 rounded-lg p-2 lg:col-span-2"><canvas id="chart-dirchurn" class="w-full h-full"></canvas></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-64"><canvas id="chart-hist" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden"><div class="chart-area h-64"><canvas id="chart-testcode" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden lg:col-span-2"><div class="chart-area h-64"><canvas id="chart-hotspots" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden lg:col-span-2"><div class="chart-area h-64"><canvas id="chart-dirchurn" class="w-full h-full"></canvas></div></div>',
+    '    <div class="chart-card w-full bg-white border border-gray-200 rounded-lg p-3 space-y-2 overflow-hidden lg:col-span-2"><div class="chart-area h-64"><canvas id="chart-risk" class="w-full h-full"></canvas></div></div>',
     '  </div>',
     '  <h2 class="text-xl font-semibold mt-8 mb-2">Ownership (top 50 low ownership)</h2>',
     '  <div class="overflow-x-auto"><table id="own-table" class="table-auto w-full text-sm bg-white border border-gray-200 rounded-lg">',
@@ -1398,6 +1547,37 @@ function buildQualityReport(data) {
     '    const Q = D.quality || {};',
     '    const fmt = n => (n||0).toLocaleString();',
     '    const PALETTE = ["#2563eb","#10b981","#f59e0b","#ef4444","#8b5cf6","#14b8a6","#f43f5e","#84cc16","#06b6d4","#eab308","#22c55e","#a855f7","#3b82f6","#d946ef","#0ea5e9","#34d399","#fb923c","#f97316"];',
+    '    // Captions/notes helpers',
+    '    function addCaption(id, title, desc) {',
+    '      const el = document.getElementById(id);',
+    '      if (!el) return;',
+    '      const card = el.closest(".chart-card") || el.parentElement;',
+    '      const area = el.closest(".chart-area") || el;',
+    '      if (!card || !area) return;',
+    '      const cap = document.createElement("div");',
+    '      cap.className = "mb-2";',
+    '      cap.innerHTML = `<div class="text-xs font-semibold text-gray-800">${title}</div><div class="text-[11px] text-gray-500">${desc}</div>`;',
+    '      card.insertBefore(cap, area);',
+    '      el.setAttribute("title", desc);',
+    '    }',
+    '    function addNoteBefore(id, title, desc) {',
+    '      const el = document.getElementById(id);',
+    '      if (!el || !el.parentElement) return;',
+    '      const note = document.createElement("div");',
+    '      note.className = "text-xs text-gray-600 mb-2";',
+    '      note.innerHTML = `<strong class="text-gray-800">${title}:</strong> ${desc}`;',
+    '      el.parentElement.insertBefore(note, el);',
+    '    }',
+    '',
+    '    // Section notes and chart captions',
+    '    addNoteBefore("kpis", "Topline indicators", "High-level signals about change size, risk and quality across the selected period.");',
+    '    addCaption("chart-hist", "Commit size histogram", "Distribution of commit sizes (adds+deletions). Heavy tails or many huge commits can stress reviews.");',
+    '    addCaption("chart-testcode", "Weekly test vs code churn", "Balance of test and code changes by week. Healthy projects see tests track code.");',
+    '    addCaption("chart-hotspots", "Hotspots (files by churn)", "Most-changed files. High churn may indicate instability or heavy iteration.");',
+    '    addCaption("chart-dirchurn", "Top directories by churn", "Areas accumulating the most change. Useful for ownership and planning.");',
+    '    addCaption("chart-risk", "Risky files (churn vs low ownership)", "High-churn files with low primary ownership are riskier; consider refactoring or clearer ownership.");',
+    '    addNoteBefore("own-table", "Ownership table", "Top 50 files with lowest primary ownership. Lower share implies many authors touching the file.");',
+    '    addNoteBefore("couple-table", "Temporal coupling", "File pairs frequently changed together; investigate hidden dependencies and missing abstractions.");',
     '',
     '    // KPIs',
     '    const sizes = (Q.commitSizes||[]).slice().sort((a,b)=>a-b);',
@@ -1482,6 +1662,42 @@ function buildQualityReport(data) {
     '      });',
     '    }',
     '',
+    '    // Risky files (churn vs low ownership) bubble',
+    '    const rf = (Q.riskFiles || []);',
+    '    if (rf.length) {',
+    '      const scaleRadius = (t) => Math.max(3, Math.min(14, 3 + Math.sqrt(t || 0)));',
+    '      const pts = rf.slice(0, 60).map(r => ({',
+    '        x: r.churn,',
+    '        y: (1 - (r.primaryShare || 0)) * 100,',
+    '        r: scaleRadius(r.touches),',
+    '        _label: r.path,',
+    '        _share: r.primaryShare,',
+    '        _touches: r.touches',
+    '      }));',
+    '      new Chart(document.getElementById("chart-risk"), {',
+    '        type: "bubble",',
+    '        data: { datasets: [{ label: "Files", data: pts, backgroundColor: "rgba(244,63,94,.35)", borderColor: "#f43f5e" }] },',
+    '        options: {',
+    '          responsive: true, maintainAspectRatio: false,',
+    '          scales: {',
+    '            x: { type: "linear", beginAtZero: true, title: { display: true, text: "Churn (adds + dels)" } },',
+    '            y: { type: "linear", beginAtZero: true, max: 100, ticks: { callback: v => v + "%" }, title: { display: true, text: "Low ownership (100% - primary share)" } }',
+    '          },',
+    '          plugins: {',
+    '            tooltip: {',
+    '              callbacks: {',
+    '                label: (ctx) => {',
+    '                  const d = ctx.raw || {};',
+    '                  const share = Math.round((d._share || 0) * 100);',
+    '                  return `${d._label}\\nChurn: ${Math.round(d.x)}  Ownership: ${share}%  Touches: ${d._touches}`;',
+    '                }',
+    '              }',
+    '            }',
+    '          }',
+    '        }',
+    '      });',
+    '    }',
+    '',
     '    // Ownership table',
     '    const ownTbody = document.querySelector("#own-table tbody");',
     '    (Q.ownership||[]).forEach(r => {',
@@ -1522,7 +1738,7 @@ function buildQualityReport(data) {
       includeMerges: !!args.merges
     });
     const commits = parseGitLog(logText);
-    const data = computeAggregates(commits);
+    const data = computeAggregates(commits, { displayStartISO: sinceArg, displayEndISO: untilArg });
     const html = buildHtmlReport(data);
     fs.writeFileSync(path.join(outDir, 'index.html'), html, 'utf8');
     const weeklyHtml = buildWeeklyReport(data);
