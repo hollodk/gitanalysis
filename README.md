@@ -10,7 +10,9 @@ Generate a static, interactive HTML report from a local Git repository. The repo
 
 - Dashboard (index.html): activity overview, change breakdowns, category/language insights, filtered timelines, top authors
 - Weekly (weekly.html): per-week author activity and weekly category distribution
-- Quality (quality.html): commit size distributions, test vs code churn, hotspots, directory churn, ownership, temporal coupling
+- Status (status.html): executive summary, recent trends (last 12 weeks), narrative, cadence (active days/idle streak), PR size norms, and this-month/last-month overviews with observations
+- Quality (quality.html): commit size distributions, test vs code churn, hotspots, directory churn, ownership, temporal coupling, risky files, PR size KPIs and Largest PRs table
+- Commits (commits.html): commit explorer with per-commit quality heuristics and filters
 
 ## Requirements
 
@@ -28,9 +30,12 @@ node src/index.js --repo /path/to/your/repo --last-full-month
 2) Open the generated report:
 - report/index.html (Dashboard)
 - report/weekly.html (Weekly)
+- report/status.html (Status)
+- report/commits.html (Commits)
 - report/quality.html (Quality)
 
 Tip: Open the HTML files in a modern browser. The UI uses Tailwind CSS and Chart.js via CDNs.
+Tip: On Status, use the Trends mini-charts and the Last month overview narrative for a quick sense of momentum, testing discipline, concentration, and delivery stability.
 
 ## CLI Usage
 
@@ -74,6 +79,8 @@ Dashboard (index.html):
 - Commits/day line chart
 - Weekly additions/deletions (stacked)
 - Daily additions/deletions (stacked)
+- Active contributors/week (line)
+- Cumulative net lines (running net sum)
 - Top authors by commits (doughnut)
 - Activity heatmap (weekday/hour, UTC)
 - Category share (by churn = adds + dels)
@@ -92,9 +99,32 @@ Quality (quality.html):
 - Weekly Test vs Code churn (stacked)
 - Hotspots (files with highest churn)
 - Top directories (and top two-level dirs) by churn
+- Risky files (churn vs low ownership) bubble
 - Ownership table (top 50 low-ownership files)
 - Temporal coupling (top 30 file pairs changed together)
 - KPIs: large commit %, dynamic large count (>P90), bug-fix commits, reverts, test churn %, high-ownership files (>=80%, >=90%)
+- PR size baselines: median and P90 (adds + deletions per PR in the selected period)
+- Largest PRs (this period) table: merged date, author, SHA, size, files, commits, subject
+
+Status (status.html):
+- KPI cards: last 14d commits and churn (vs prior 14d), active authors (last week vs previous), active days (last 14) with idle streak, test tracking (last 4 weeks vs prior), large commit %, risky files count, PR size (median/P90)
+- Trends mini-charts (last 12 weeks): commits/week, churn/week, active authors/week, test share/week
+- Good/Risk signals include cadence checks: low active days (last 14) and prolonged idle streaks are flagged
+- Narrative overview: short human-readable summary of trends
+- This month overview: month-to-date activity, change size, testing, diffusion, fixes/reverts, concentration, pace and volatility
+- Last month overview: activity, change size, testing, diffusion, fixes/reverts, concentration, pace and volatility
+
+Commits (commits.html):
+- Filters: search (author/subject/SHA), min churn, Only large, Code without tests, High diffusion, sort (churn, low test %, high diffusion, newest)
+- Columns: Date, Author, SHA, Churn, Files, Dirs, Entropy, Test%, Max/file, Flags, Subject
+- Legend/definitions:
+  - Churn: additions + deletions in the commit
+  - Files: number of files changed
+  - Dirs: distinct top-level directories touched
+  - Entropy: normalized diffusion across files (0–1); higher = more spread
+  - Test%: percent of Code+Tests churn that is Tests
+  - Max/file: largest per-file churn in this commit
+  - Flags: Large (> P90 size), Code no tests (≥50 code lines, 0 test lines), High diffusion (entropy ≥ 0.7), Fix/Revert
 
 ## How Data Is Classified
 
@@ -113,6 +143,26 @@ Quality (quality.html):
 - Dates and weeks:
   - Dates are computed in UTC.
   - Weeks follow ISO week numbering (YYYY-Www).
+  - Cadence (active days/idle streak): computed from a dense daily series (adds + deletions) so idle calendar days are counted; last 14 and last 7 windows are used for KPI and signals
+
+Commit-level heuristics:
+- Large commit (dynamic): size > P90 of commit sizes in the selected period
+- High diffusion: entropy ≥ 0.7 (normalized distribution of churn across files)
+- Code without tests: code churn ≥ 50 lines and test churn = 0
+- Test share: Tests churn / (Code churn + Tests churn)
+- “Risky files” (quality page): high churn with low primary ownership (visualized as a bubble chart)
+
+### PR/MR sizing and norms
+- Scope: computed from merge commits in the selected period; commit-level stats exclude merges by default to avoid double counting.
+- How size is measured:
+  - For a 2-parent merge M with parents P1 (target) and P2 (topic): base = git merge-base P1 P2; size = git diff -w -M -C --numstat base..P2
+  - Squash merge fallback (single parent): size = git diff -w -M -C --numstat parent..M
+  - Noise reduction: ignores whitespace (-w), detects renames/moves (-M -C), and excludes common generated/vendor/lockfile paths.
+- What you see:
+  - Quality page KPIs: PR size median and P90; plus a "Largest PRs (this period)" table
+  - Status page KPI: "PR size (median / P90)"
+- Norms/baselines:
+  - Baselines are computed over the selected period: p50 (median), p75, p90 for size, files, and commits per PR
 
 ## Mailmap Support
 
@@ -139,6 +189,11 @@ The Git command uses --use-mailmap so your repo can unify author identities via 
   - All dates and charts use UTC to avoid local-time ambiguities.
 - Very large repos
   - Narrow the date range, or be patient; CPU and disk I/O can be significant on first run.
+
+- PRs table empty
+  - The “Largest PRs” table is derived from merge commits in the selected range. If your project uses squash merges or there were no merges in the window, widen the date range. Squash merges are sized via parent..merge fallback when available.
+- Cadence seems off
+  - The “Active days (last 14)” KPI uses a dense daily churn series. Ensure your selected date range covers the calendar days you expect; otherwise, widen the range or remove restrictive --since/--until filters.
 
 ## Development
 
